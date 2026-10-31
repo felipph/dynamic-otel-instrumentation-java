@@ -43,25 +43,28 @@ public class DynamicAdvice {
 
         // #t returns internal name with slashes (e.g. com/sample/app/Foo), convert to dots
         String dotClassName = className.replace('/', '.');
+        // Prefer the user/target class for Spring CGLIB/ByteBuddy proxies (FooImpl$$SpringCGLIB$$0)
+        String logicalClassName = unwrapProxyClassName(dotClassName);
 
         // Get tracer from the OTel Java Agent's GlobalOpenTelemetry
         Tracer tracer = GlobalOpenTelemetry.getTracer("dynamic-instrumentation", "1.0.0");
 
-        // Build span name (extract simple class name)
-        int lastDot = dotClassName.lastIndexOf('.');
-        String simpleClassName = lastDot >= 0 ? dotClassName.substring(lastDot + 1) : dotClassName;
+        // Build span name (extract simple class name from the logical/user class)
+        int lastDot = logicalClassName.lastIndexOf('.');
+        String simpleClassName = lastDot >= 0 ? logicalClassName.substring(lastDot + 1) : logicalClassName;
         String spanName = simpleClassName + "." + methodName;
 
         // Create and start span
         span = tracer.spanBuilder(spanName)
                 .setSpanKind(SpanKind.INTERNAL)
-                .setAttribute("code.namespace", dotClassName)
+                .setAttribute("code.namespace", logicalClassName)
                 .setAttribute("code.function", methodName)
                 .startSpan();
 
         // Detect if this method was instrumented via an interface and set attribute
         // Uses findRulesForHierarchy for rule-based matches, and falls back to
-        // checking declared methods on interfaces for package-level instrumentation
+        // checking declared methods on interfaces for package-level instrumentation.
+        // Lookup starts from the runtime (possibly proxy) class so hierarchy walking works.
         DynamicInstrumentationConfig.RuleMatch ruleMatch =
                 DynamicInstrumentationConfig.findRulesForHierarchy(dotClassName, methodName);
         List<DynamicInstrumentationConfig.AttributeRule> rules =
@@ -70,21 +73,10 @@ public class DynamicAdvice {
             span.setAttribute("code.instrumented.interface", ruleMatch.getSourceClassName());
         } else if (ruleMatch == null) {
             // No explicit rules — this is likely a package-level instrumented method.
-            // Check if the method is declared by an interface this class implements.
-            try {
-                Class<?> runtimeClass = Class.forName(dotClassName, false,
-                        Thread.currentThread().getContextClassLoader());
-                for (Class<?> iface : runtimeClass.getInterfaces()) {
-                    try {
-                        iface.getMethod(methodName, (Class<?>[]) null);
-                        span.setAttribute("code.instrumented.interface", iface.getName());
-                        break;
-                    } catch (NoSuchMethodException ignored) {
-                        // method not declared by this interface, try next
-                    }
-                }
-            } catch (Exception ignored) {
-                // skip
+            // Check if the method is declared by an interface this class (or superclass) implements.
+            String interfaceName = findDeclaringInterface(dotClassName, methodName);
+            if (interfaceName != null) {
+                span.setAttribute("code.instrumented.interface", interfaceName);
             }
         }
 
@@ -119,8 +111,9 @@ public class DynamicAdvice {
                             span.setAttribute(rule.getAttributeName(), value);
                         }
                     }
-                } catch (Exception ignored) {
-                    // Silently skip attribute extraction failures to avoid breaking the application
+                } catch (Throwable ignored) {
+                    // Catch Errors too (e.g. linkage errors): an escape here would skip makeCurrent()
+                    // and leave the span un-ended, since suppress swallows it silently.
                 }
             }
         }
@@ -130,6 +123,8 @@ public class DynamicAdvice {
 
     @Advice.OnMethodExit(onThrowable = Throwable.class, suppress = Throwable.class)
     public static void onExit(
+            @Advice.Origin("#m") String methodName,
+            @Advice.Origin("#t") String className,
             @Advice.Return(typing = Assigner.Typing.DYNAMIC, readOnly = false) Object returnValue,
             @Advice.Local("otelSpan") Span span,
             @Advice.Local("returnRules") List<DynamicInstrumentationConfig.ReturnValueRule> returnRules,
@@ -165,8 +160,8 @@ public class DynamicAdvice {
                         if (value != null) {
                             span.setAttribute(rule.getAttributeName(), value);
                         }
-                    } catch (Exception ignored) {
-                        // Silently skip attribute extraction failures
+                    } catch (Throwable ignored) {
+                        // Catch Errors too: an escape here would skip span.end()
                     }
                 }
             }
@@ -177,5 +172,51 @@ public class DynamicAdvice {
             }
             span.end();
         }
+    }
+
+    /**
+     * Strip Spring CGLIB / ByteBuddy proxy suffixes so spans use the user class name.
+     * Example: {@code com.foo.BarImpl$$SpringCGLIB$$0} → {@code com.foo.BarImpl}
+     */
+    public static String unwrapProxyClassName(String className) {
+        if (className == null) {
+            return null;
+        }
+        int idx = className.indexOf("$$");
+        if (idx > 0) {
+            return className.substring(0, idx);
+        }
+        return className;
+    }
+
+    /**
+     * Find an interface (on the class or any superclass) that declares {@code methodName}.
+     * Walks superclasses so Spring CGLIB proxies still resolve the business interface.
+     */
+    public static String findDeclaringInterface(String runtimeClassName, String methodName) {
+        try {
+            Class<?> runtimeClass = Class.forName(runtimeClassName, false,
+                    Thread.currentThread().getContextClassLoader());
+            Class<?> current = runtimeClass;
+            while (current != null && current != Object.class) {
+                for (Class<?> iface : current.getInterfaces()) {
+                    try {
+                        // Use getMethods() scan — getMethod(name, null) is invalid and
+                        // we don't know the parameter types here.
+                        for (Method m : iface.getMethods()) {
+                            if (m.getName().equals(methodName)) {
+                                return iface.getName();
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // try next interface
+                    }
+                }
+                current = current.getSuperclass();
+            }
+        } catch (Exception ignored) {
+            // skip
+        }
+        return null;
     }
 }

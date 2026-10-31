@@ -4,6 +4,7 @@ import java.util.List;
 
 import com.otel.dynamic.config.ConfigurationManager;
 import com.otel.dynamic.config.model.PackageConfig;
+import com.otel.dynamic.util.Logger;
 import io.opentelemetry.javaagent.extension.instrumentation.TypeInstrumentation;
 import io.opentelemetry.javaagent.extension.instrumentation.TypeTransformer;
 import net.bytebuddy.description.method.MethodDescription;
@@ -21,6 +22,21 @@ import net.bytebuddy.matcher.ElementMatchers;
  * IMPORTANT: This instrumentation checks configuration at match time, enabling
  * hot-reload functionality. When retransformClasses() is called after a config
  * change, this matcher will re-evaluate against the updated configuration.
+ *
+ * Spring AOP notes:
+ * <ul>
+ *   <li>{@code @Transactional}/{@code @Async} services are invoked via CGLIB proxies
+ *       ({@code FooImpl$$SpringCGLIB$$0}) that live in the same package as the target but
+ *       do not carry {@code @Service}. Annotation checks therefore walk superclasses.</li>
+ *   <li>If a class is in a configured package but fails the annotation filter, matching
+ *       falls through to interface-hierarchy checks instead of rejecting early.</li>
+ *   <li>Configured <em>interfaces</em> are not instrumented themselves (abstract methods
+ *       have no body). Concrete implementations / proxies are matched via hierarchy.</li>
+ *   <li>Some application classes (notably Spring {@code @Service} implementations) can be
+ *       defined while ByteBuddy is already inside a transform, which skips instrumentation.
+ *       {@link com.otel.dynamic.jmx.ConfigManager} performs a catch-up retransform after
+ *       startup to cover those classes.</li>
+ * </ul>
  */
 public class GlobalTypeInstrumentation implements TypeInstrumentation {
 
@@ -31,227 +47,217 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
             public boolean matches(TypeDescription target) {
                 String className = target.getName();
 
-                // 1. Check explicit class configuration (from "instrumentations" section)
-                // These don't require annotation filtering
+                // 1. Explicit class configuration (instrumentations section).
+                //    Skip interfaces — abstract methods cannot receive OnMethodEnter advice.
+                //    Implementations are matched in step 3 via hierarchy.
                 if (ConfigurationManager.getInstance().hasExplicitClassConfig(className)) {
-                    // Check concreteOnly for explicit class config
+                    if (target.isInterface()) {
+                        return false;
+                    }
                     if (shouldSkipAbstractClass(target, className)) {
                         return false;
                     }
                     return true;
                 }
 
-                // 2. Check package configuration with annotation filtering
+                // 2. Package configuration with annotation filtering (incl. superclass
+                //    annotations for Spring CGLIB proxies). Fall through on annotation miss.
                 PackageConfig pkgConfig = ConfigurationManager.getInstance().getMatchingPackageConfig(className);
-                if (pkgConfig != null) {
-                    List<String> annotations = pkgConfig.getAnnotations();
-                    // If no annotations specified, match all classes in package
-                    if (annotations == null || annotations.isEmpty()) {
-                        return true;
-                    }
-                    // Check if class has any of the required annotations
-                    for (String annotation : annotations) {
-                        if (hasAnnotation(target, annotation)) {
-                            return true;
-                        }
-                    }
-                    // Class is in package but doesn't have required annotation
-                    return false;
-                }
-
-                // 3. Check hierarchy for interface-based configuration
-                TypeDescription current = target;
-                try {
-                    while (current != null && !current.represents(Object.class)) {
-                        // Check interfaces of this class
-                        for (TypeDescription.Generic iface : current.getInterfaces()) {
-                            String interfaceName = iface.asErasure().getName();
-                            if (ConfigurationManager.getInstance().hasExplicitClassConfig(interfaceName)) {
-                                // Check concreteOnly for interface-based config
-                                if (shouldSkipAbstractClassForInterface(target, interfaceName)) {
-                                    return false;
-                                }
-                                return true;
-                            }
-                        }
-
-                        // Move to superclass
-                        TypeDescription.Generic superClassGen = current.getSuperClass();
-                        current = (superClassGen != null) ? superClassGen.asErasure() : null;
-                    }
-                } catch (Exception e) {
-                    // Ignore resolution errors
-                }
-
-                return false;
-            }
-
-            /**
-             * Check if this abstract class should be skipped based on concreteOnly configuration.
-             * This checks if any method in the configuration for this class has concreteOnly=true.
-             */
-            private boolean shouldSkipAbstractClass(TypeDescription target, String configuredClassName) {
-                // If the class is not abstract, never skip
-                if (!target.isAbstract()) {
-                    return false;
-                }
-
-                // Check if concreteOnly is enabled for this class (any method)
-                // We need to check all configured methods for this class
-                return ConfigurationManager.getInstance().isConcreteOnlyForHierarchy(target.getName(), "*");
-            }
-
-            /**
-             * Check if this abstract class should be skipped when matched via an interface.
-             * This checks if the interface configuration has concreteOnly=true.
-             */
-            private boolean shouldSkipAbstractClassForInterface(TypeDescription target, String interfaceName) {
-                // If the class is not abstract, never skip
-                if (!target.isAbstract()) {
-                    return false;
-                }
-
-                // Check if concreteOnly is enabled globally
-                if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, "*")) {
+                if (pkgConfig != null && matchesPackageAnnotations(target, pkgConfig)) {
                     return true;
                 }
 
-                // Also check if global concreteOnly is set
-                return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
-                        && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
-            }
-
-            private boolean hasAnnotation(TypeDescription target, String annotationName) {
-                try {
-                    // Use ByteBuddy's annotation matcher which handles inheritance
-                    return ElementMatchers.isAnnotatedWith(ElementMatchers.named(annotationName)).matches(target);
-                } catch (Exception e) {
-                    return false;
-                }
+                // 3. Hierarchy: class implements / extends a configured interface or class
+                return matchesConfiguredInterface(target);
             }
         };
     }
 
     @Override
     public void transform(TypeTransformer typeTransformer) {
-        // Apply advice to methods that are configured for instrumentation
-        // Exclude constructors, synthetic methods, and common Object methods
         typeTransformer.applyAdviceToMethod(
             new ElementMatcher.Junction.AbstractBase<MethodDescription>() {
                 @Override
                 public boolean matches(MethodDescription target) {
-                    // Skip constructors and synthetic methods
-                    if (target.isConstructor() || target.isSynthetic()) {
+                    if (target.isConstructor()) {
                         return false;
                     }
 
                     String methodName = target.getName();
+                    String ownerName = target.getDeclaringType().asErasure().getName();
 
-                    // Skip common Object methods
+                    // Skip synthetic/bridge methods, except on Spring CGLIB proxies where
+                    // overridden business methods may be marked synthetic.
+                    boolean springProxy = ownerName.contains("$$SpringCGLIB$$")
+                            || ownerName.contains("$$EnhancerBySpringCGLIB$$");
+                    if (!springProxy && (target.isSynthetic() || target.isBridge())) {
+                        return false;
+                    }
+
                     if (methodName.equals("equals") || methodName.equals("hashCode") ||
-                        methodName.equals("toString") || methodName.equals("getClass")) {
+                        methodName.equals("toString") || methodName.equals("getClass") ||
+                        methodName.startsWith("CGLIB$") || methodName.startsWith("FastClass")) {
                         return false;
                     }
 
                     TypeDescription declaringType = target.getDeclaringType().asErasure();
                     String declaringClassName = declaringType.getName();
 
-                    // 1. Check explicit method configuration (no annotation filtering)
+                    // 1. Explicit method configuration
                     if (ConfigurationManager.getInstance().isMethodInstrumented(declaringClassName, methodName)) {
-                        // Check concreteOnly for explicit method config
-                        if (shouldSkipAbstractMethod(declaringType, methodName)) {
-                            return false;
-                        }
+                        return !shouldSkipAbstractMethod(declaringType, methodName);
+                    }
+
+                    // 2. Package-level (annotation check walks superclasses for CGLIB)
+                    PackageConfig pkgConfig = ConfigurationManager.getInstance()
+                            .getMatchingPackageConfig(declaringClassName);
+                    if (pkgConfig != null && matchesPackageAnnotations(declaringType, pkgConfig)) {
                         return true;
                     }
 
-                    // 2. Check if this is a package-level instrumented class
-                    // Must also verify annotation filtering
-                    PackageConfig pkgConfig = ConfigurationManager.getInstance().getMatchingPackageConfig(declaringClassName);
-                    if (pkgConfig != null) {
-                        List<String> annotations = pkgConfig.getAnnotations();
-                        // If no annotations filter, or if class has required annotation, match
-                        if (annotations == null || annotations.isEmpty()) {
-                            return true;
-                        }
-                        // Check annotation - must have at least one
-                        for (String annotation : annotations) {
-                            if (hasAnnotation(declaringType, annotation)) {
-                                return true;
-                            }
-                        }
-                        // Class is in package but doesn't have required annotation
-                        return false;
-                    }
-
-                    // 3. Check hierarchy for interface-based configuration
-                    TypeDescription current = declaringType;
-                    try {
-                        while (current != null && !current.represents(Object.class)) {
-                            // Check interfaces
-                            for (TypeDescription.Generic iface : current.getInterfaces()) {
-                                String interfaceName = iface.asErasure().getName();
-                                if (ConfigurationManager.getInstance().isMethodInstrumented(interfaceName, methodName)) {
-                                    // Check concreteOnly for interface-based config
-                                    if (shouldSkipAbstractMethodForInterface(declaringType, interfaceName, methodName)) {
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                            }
-
-                            // Move to superclass
-                            TypeDescription.Generic superClassGen = current.getSuperClass();
-                            current = (superClassGen != null) ? superClassGen.asErasure() : null;
-                        }
-                    } catch (Exception e) {
-                        // Ignore resolution errors
-                    }
-
-                    return false;
-                }
-
-                /**
-                 * Check if this abstract class method should be skipped based on concreteOnly.
-                 */
-                private boolean shouldSkipAbstractMethod(TypeDescription declaringType, String methodName) {
-                    // If the class is not abstract, never skip
-                    if (!declaringType.isAbstract()) {
-                        return false;
-                    }
-
-                    // Check if concreteOnly is enabled for this method
-                    return ConfigurationManager.getInstance().isConcreteOnly(declaringType.getName(), methodName);
-                }
-
-                /**
-                 * Check if this abstract class method should be skipped when matched via an interface.
-                 */
-                private boolean shouldSkipAbstractMethodForInterface(TypeDescription declaringType, String interfaceName, String methodName) {
-                    // If the class is not abstract, never skip
-                    if (!declaringType.isAbstract()) {
-                        return false;
-                    }
-
-                    // Check if concreteOnly is enabled for this interface+method
-                    if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, methodName)) {
-                        return true;
-                    }
-
-                    // Also check if global concreteOnly is set
-                    return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
-                            && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
-                }
-
-                private boolean hasAnnotation(TypeDescription target, String annotationName) {
-                    try {
-                        return ElementMatchers.isAnnotatedWith(ElementMatchers.named(annotationName)).matches(target);
-                    } catch (Exception e) {
-                        return false;
-                    }
+                    // 3. Interface hierarchy
+                    return matchesConfiguredInterfaceMethod(declaringType, methodName);
                 }
             },
             DynamicAdvice.class.getName()
         );
+    }
+
+    /**
+     * Returns true when package config has no annotation filter, or when {@code target}
+     * (or one of its superclasses) carries at least one required annotation.
+     */
+    private static boolean matchesPackageAnnotations(TypeDescription target, PackageConfig pkgConfig) {
+        List<String> annotations = pkgConfig.getAnnotations();
+        if (annotations == null || annotations.isEmpty()) {
+            return true;
+        }
+        for (String annotation : annotations) {
+            if (hasAnnotationInHierarchy(target, annotation)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True if this type implements (directly or via superclass) an interface that has
+     * explicit instrumentation configuration.
+     */
+    private static boolean matchesConfiguredInterface(TypeDescription target) {
+        // Never apply advice to the interface type itself
+        if (target.isInterface()) {
+            return false;
+        }
+
+        TypeDescription current = target;
+        try {
+            while (current != null && !current.represents(Object.class)) {
+                for (TypeDescription.Generic iface : current.getInterfaces()) {
+                    String interfaceName = iface.asErasure().getName();
+                    if (ConfigurationManager.getInstance().hasExplicitClassConfig(interfaceName)) {
+                        if (shouldSkipAbstractClassForInterface(target, interfaceName)) {
+                            return false;
+                        }
+                        if (Logger.isDebugEnabled()) {
+                            Logger.debug("typeMatcher hierarchy match: " + target.getName()
+                                    + " via " + interfaceName);
+                        }
+                        return true;
+                    }
+                }
+
+                TypeDescription.Generic superClassGen = current.getSuperClass();
+                current = (superClassGen != null) ? superClassGen.asErasure() : null;
+            }
+        } catch (Exception e) {
+            // Ignore resolution errors
+        }
+        return false;
+    }
+
+    /**
+     * True if this type (or a superclass) implements an interface with an explicit
+     * method-level instrumentation rule for {@code methodName}.
+     */
+    private static boolean matchesConfiguredInterfaceMethod(TypeDescription declaringType, String methodName) {
+        TypeDescription current = declaringType;
+        try {
+            while (current != null && !current.represents(Object.class)) {
+                for (TypeDescription.Generic iface : current.getInterfaces()) {
+                    String interfaceName = iface.asErasure().getName();
+                    if (ConfigurationManager.getInstance().isMethodInstrumented(interfaceName, methodName)) {
+                        if (shouldSkipAbstractMethodForInterface(declaringType, interfaceName, methodName)) {
+                            return false;
+                        }
+                        return true;
+                    }
+                }
+
+                TypeDescription.Generic superClassGen = current.getSuperClass();
+                current = (superClassGen != null) ? superClassGen.asErasure() : null;
+            }
+        } catch (Exception e) {
+            // Ignore resolution errors
+        }
+        return false;
+    }
+
+    /**
+     * Check annotation on the class and its superclasses. Needed because Spring
+     * stereotypes like {@code @Service} are not {@code @Inherited}, yet CGLIB
+     * proxies subclass the annotated implementation.
+     */
+    private static boolean hasAnnotationInHierarchy(TypeDescription target, String annotationName) {
+        try {
+            TypeDescription current = target;
+            while (current != null && !current.represents(Object.class)) {
+                if (ElementMatchers.isAnnotatedWith(ElementMatchers.named(annotationName)).matches(current)) {
+                    return true;
+                }
+                TypeDescription.Generic superClassGen = current.getSuperClass();
+                current = (superClassGen != null) ? superClassGen.asErasure() : null;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean shouldSkipAbstractClass(TypeDescription target, String configuredClassName) {
+        if (!target.isAbstract()) {
+            return false;
+        }
+        return ConfigurationManager.getInstance().isConcreteOnlyForHierarchy(target.getName(), "*");
+    }
+
+    private static boolean shouldSkipAbstractClassForInterface(TypeDescription target, String interfaceName) {
+        if (!target.isAbstract()) {
+            return false;
+        }
+        if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, "*")) {
+            return true;
+        }
+        return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
+                && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
+    }
+
+    private static boolean shouldSkipAbstractMethod(TypeDescription declaringType, String methodName) {
+        if (!declaringType.isAbstract()) {
+            return false;
+        }
+        return ConfigurationManager.getInstance().isConcreteOnly(declaringType.getName(), methodName);
+    }
+
+    private static boolean shouldSkipAbstractMethodForInterface(
+            TypeDescription declaringType, String interfaceName, String methodName) {
+        if (!declaringType.isAbstract()) {
+            return false;
+        }
+        if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, methodName)) {
+            return true;
+        }
+        return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
+                && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
     }
 }

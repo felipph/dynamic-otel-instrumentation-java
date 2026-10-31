@@ -484,6 +484,17 @@ In this example:
 - **All `@Service` classes** in `com.myapp` get basic span creation (class name, method name)
 - **`OrderService.createOrder`** additionally extracts `app.customer_id` from the first argument
 
+### Spring proxies (CGLIB)
+
+Spring often invokes a service through a CGLIB proxy (`OrderServiceImpl$$SpringCGLIB$$0`) rather than the class you wrote. The extension treats that proxy as the user class:
+
+- Package annotation filters walk the superclass chain, so a proxy matches `@Service` declared on `OrderServiceImpl`.
+- The configured interface itself is not advised. Only implementations are.
+- Synthetic and bridge methods are skipped, except on `$$SpringCGLIB$$` / `$$EnhancerBySpringCGLIB$$` proxies, where Spring marks overridden business methods as synthetic.
+- Span name and `code.namespace` drop the `$$...` suffix, so the span is `OrderServiceImpl.createOrder`, not the proxy class name.
+
+Spring can load `*ServiceImpl` and those proxies without passing through the ByteBuddy transformer. After startup the extension retransforms matching classes already loaded, at about 5s, 15s, and 35s. Wait for `Catch-up retransform complete` in the log before sending traffic, or the first requests can miss service spans.
+
 ---
 
 ## Advanced Attribute Extraction
@@ -506,7 +517,7 @@ The `methodCall` field supports **dot notation** for navigating object graphs. T
 
 This is equivalent to: `orderRequest.getCustomer().getAddress().getCity()`
 
-**Error Handling:** If any method in the chain returns `null` or throws an exception, the attribute is silently skipped (no error is propagated to your application).
+**Error Handling:** If any method in the chain returns `null`, throws, or fails to link, that attribute is skipped. The span is still ended and exported. A failure while reading one attribute does not drop the span.
 
 ### Return Value Capture
 
@@ -560,7 +571,7 @@ Every instrumented method produces a span with these **automatic attributes**:
 
 | Attribute | Description | Example |
 |-----------|-------------|---------|
-| `code.namespace` | Fully qualified class name | `com.myapp.service.OrderService` |
+| `code.namespace` | Fully qualified user class name (proxy suffixes stripped) | `com.myapp.service.impl.OrderServiceImpl` |
 | `code.function` | Method name | `createOrder` |
 | `code.instrumented.interface` | *(Only if matched via interface)* The interface name | `com.myapp.service.IOrderService` |
 
@@ -568,8 +579,8 @@ Plus any **custom attributes** defined in the `attributes` array (extracted from
 
 ### Span Naming
 
-Spans are named `SimpleClassName.methodName`, e.g.:
-- `OrderService.createOrder`
+Spans are named `SimpleClassName.methodName` using the user class, not the interface and not a Spring proxy, e.g.:
+- `OrderServiceImpl.createOrder`
 - `CustomerRepository.findById`
 
 ### Interface Detection
@@ -765,7 +776,19 @@ jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
 - Verify `instrumentation.json` has correct fully-qualified class names
 - Verify the OTLP endpoint is reachable from the application container
 - Check protocol: OTel agent v2.25.0+ defaults to `http/protobuf` (port 4318). Use `grpc` (port 4317) if your collector expects it
-- Check logs for `Dynamic instrumentation: N classes configured`
+- Check logs for `Dynamic instrumentation: N method rules configured`
+- On Spring Boot, wait for `Catch-up retransform complete` before generating traffic. Service implementations and CGLIB proxies are often loaded outside the initial transformer
+- Jaeger all-in-one does not implement the OTLP logs or metrics services. Set `OTEL_LOGS_EXPORTER=none` and `OTEL_METRICS_EXPORTER=none` to avoid `UNIMPLEMENTED` export errors. Traces are unaffected
+
+### Span started but never exported
+
+**Symptom:** A method is clearly invoked (child spans exist) but its own span never reaches the backend. Other methods on the same class export normally.
+
+**Cause:** Attribute extraction used to let a linkage `Error` escape the advice. ByteBuddy `suppress` swallowed it, so the span was never ended. This showed up on chained calls such as `getItems.size` before nested helper classes were registered.
+
+**Checks:**
+- Custom attributes use public no-arg getters (`getX` or `getX.getY`)
+- A missing attribute is skipped; the span should still appear
 
 ### ClassNotFoundException in Advice
 
@@ -773,7 +796,7 @@ jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
 
 **Cause:** Helper classes not injected into the app classloader.
 
-**Fix:** Ensure `getAdditionalHelperClassNames()` in `ConfigDrivenInstrumentationModule` lists all classes used by the advice.
+**Fix:** Ensure `getAdditionalHelperClassNames()` in `ConfigDrivenInstrumentationModule` lists every class the advice touches, including nested classes such as `ReflectionHelper$MethodKey`. A nested class left off the list is loaded from the bootstrap classloader and private access fails with `IllegalAccessError`.
 
 ### Interface Instrumentation Not Working
 
@@ -781,8 +804,8 @@ jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
 
 **Checks:**
 - The `className` must be the fully-qualified **interface** name
-- The `DynamicTypeInstrumentation` uses `hasSuperType(named(...))` which matches all implementations
-- Verify the implementing class is actually loaded by the JVM
+- Matching walks the type hierarchy, so every implementation of that interface is included. The interface type itself is not advised
+- On Spring, wait for `Catch-up retransform complete`. CGLIB proxies and `*ServiceImpl` classes are often loaded outside the first transformer pass
 
 ### Useful Log Patterns
 
@@ -903,8 +926,8 @@ POST /api/orders (HTTP span from OTel auto-instrumentation)
       ├── code.namespace = com.myapp.controller.OrderController
       ├── code.function = createOrder
       │
-      └── OrderService.createOrder
-          ├── code.namespace = com.myapp.service.OrderService
+      └── OrderServiceImpl.createOrder
+          ├── code.namespace = com.myapp.service.impl.OrderServiceImpl
           ├── code.function = createOrder
           ├── code.instrumented.interface = com.myapp.service.IOrderService
           ├── app.customer_id = 42

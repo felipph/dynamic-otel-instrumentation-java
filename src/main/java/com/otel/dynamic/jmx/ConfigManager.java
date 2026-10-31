@@ -6,6 +6,7 @@ import com.otel.dynamic.config.ConfigurationManager;
 import com.otel.dynamic.config.model.AttributeDefinition;
 import com.otel.dynamic.config.model.InstrumentationConfig;
 import com.otel.dynamic.config.model.MethodConfig;
+import com.otel.dynamic.config.model.PackageConfig;
 import com.otel.dynamic.config.model.ReturnValueAttribute;
 import com.otel.dynamic.agent.DynamicInstrumentationConfig;
 import com.otel.dynamic.util.Logger;
@@ -13,6 +14,7 @@ import com.otel.dynamic.util.Logger;
 import javax.management.InstanceAlreadyExistsException;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
+import java.lang.annotation.Annotation;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
@@ -50,6 +52,13 @@ public class ConfigManager implements ConfigManagerMBean {
     private static final int MBEAN_REGISTRATION_MAX_RETRIES = 12;
 
     /**
+     * Delays (ms from thread start) for catch-up retransforms. Needed because
+     * ByteBuddy skips classes defined while already inside a transform — common for
+     * Spring {@code @Service} implementations loaded during controller instrumentation.
+     */
+    private static final long[] INITIAL_RETRANSFORM_DELAYS_MS = {5_000L, 15_000L, 35_000L};
+
+    /**
      * Initialize the ConfigManager with the required dependencies.
      * MBean registration is deferred to a background thread to avoid triggering
      * LogManager initialization during the OTel agent premain phase, which would
@@ -59,8 +68,162 @@ public class ConfigManager implements ConfigManagerMBean {
         if (instance == null) {
             instance = new ConfigManager(configManager);
             instance.deferMBeanRegistration();
+            instance.deferInitialRetransform();
         }
         return instance;
+    }
+
+    /**
+     * Retransform classes that were skipped at first definition (ByteBuddy reentrancy)
+     * or defined outside ClassFileTransformer hooks (e.g. some CGLIB proxies).
+     */
+    private void deferInitialRetransform() {
+        Thread t = new Thread(() -> {
+            long elapsed = 0L;
+            for (long delay : INITIAL_RETRANSFORM_DELAYS_MS) {
+                try {
+                    Thread.sleep(Math.max(0L, delay - elapsed));
+                    elapsed = delay;
+                    retransformAllMatchingClasses();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    Logger.warn("Initial retransform thread interrupted");
+                    return;
+                } catch (Exception e) {
+                    Logger.error("Initial catch-up retransform failed", e);
+                }
+            }
+        }, "DynamicInstrumentation-InitialRetransform");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Retransform every loaded, modifiable class that matches the current configuration
+     * (package rules, explicit classes, or hierarchy under configured interfaces).
+     */
+    void retransformAllMatchingClasses() {
+        Instrumentation inst = InstrumentationAccessor.getInstrumentation();
+        if (inst == null) {
+            Logger.warn("Instrumentation instance not available - skipping catch-up retransform. "
+                    + "Add this JAR as -javaagent for hot reload / catch-up support.");
+            return;
+        }
+
+        InstrumentationConfig config = configManager.getConfig();
+        if (config == null) {
+            return;
+        }
+
+        Set<String> explicitClassNames = new HashSet<>();
+        if (config.getInstrumentations() != null) {
+            for (MethodConfig mc : config.getInstrumentations()) {
+                if (mc.getClassName() != null) {
+                    explicitClassNames.add(mc.getClassName());
+                }
+            }
+        }
+
+        List<PackageConfig> packages = config.getPackages() != null
+                ? config.getPackages()
+                : java.util.Collections.<PackageConfig>emptyList();
+
+        Set<Class<?>> toRetransform = new HashSet<>();
+        for (Class<?> clazz : inst.getAllLoadedClasses()) {
+            if (!inst.isModifiableClass(clazz)) {
+                continue;
+            }
+            if (clazz.isInterface() || clazz.isAnnotation() || clazz.isArray() || clazz.isPrimitive()) {
+                continue;
+            }
+            if (shouldRetransform(clazz, explicitClassNames, packages)) {
+                toRetransform.add(clazz);
+            }
+        }
+
+        if (toRetransform.isEmpty()) {
+            Logger.info("Catch-up retransform: no matching loaded classes");
+            return;
+        }
+
+        try {
+            List<String> names = new ArrayList<>();
+            for (Class<?> c : toRetransform) {
+                names.add(c.getName());
+            }
+            names.sort(String::compareTo);
+            Logger.info("Catch-up retransform: " + toRetransform.size() + " classes: " + names);
+            inst.retransformClasses(toRetransform.toArray(new Class<?>[0]));
+            Logger.info("Catch-up retransform complete");
+        } catch (Exception e) {
+            Logger.error("Catch-up retransform failed", e);
+        }
+    }
+
+    /**
+     * Runtime equivalent of GlobalTypeInstrumentation type matching for catch-up.
+     */
+    private boolean shouldRetransform(Class<?> clazz, Set<String> explicitClassNames, List<PackageConfig> packages) {
+        String name = clazz.getName();
+
+        if (explicitClassNames.contains(name)) {
+            return true;
+        }
+
+        // Package + annotation (walk superclasses for CGLIB proxies)
+        for (PackageConfig pkg : packages) {
+            if (!isInPackage(name, pkg)) {
+                continue;
+            }
+            List<String> annotations = pkg.getAnnotations();
+            if (annotations == null || annotations.isEmpty()) {
+                return true;
+            }
+            if (hasAnyAnnotationInHierarchy(clazz, annotations)) {
+                return true;
+            }
+        }
+
+        // Implements a configured interface (or superclass does)
+        Class<?> current = clazz;
+        while (current != null && current != Object.class) {
+            for (Class<?> iface : current.getInterfaces()) {
+                if (explicitClassNames.contains(iface.getName())) {
+                    return true;
+                }
+            }
+            current = current.getSuperclass();
+        }
+
+        return false;
+    }
+
+    private static boolean isInPackage(String className, PackageConfig pkg) {
+        String packageName = pkg.getPackageName();
+        if (packageName == null || !className.startsWith(packageName + ".")) {
+            return false;
+        }
+        if (pkg.isRecursive()) {
+            return true;
+        }
+        String remainder = className.substring(packageName.length() + 1);
+        return !remainder.contains(".");
+    }
+
+    private static boolean hasAnyAnnotationInHierarchy(Class<?> clazz, List<String> annotationNames) {
+        Class<?> current = clazz;
+        while (current != null && current != Object.class) {
+            for (Annotation annotation : current.getAnnotations()) {
+                String annName = annotation.annotationType().getName();
+                for (String wanted : annotationNames) {
+                    if (wanted.equals(annName)) {
+                        return true;
+                    }
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return false;
     }
 
     /**

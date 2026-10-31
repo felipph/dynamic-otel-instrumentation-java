@@ -352,10 +352,15 @@ JVM Start
 │    │     DynamicInstrumentationConfig$AttributeRule         │    │
 │    │ • com.otel.dynamic.extension.                         │    │
 │    │     DynamicInstrumentationConfig$RuleMatch             │    │
+│    │ • com.otel.dynamic.util.ReflectionHelper               │    │
+│    │ • com.otel.dynamic.util.ReflectionHelper$MethodKey     │    │
 │    └──────────────────────────────────────────────────────┘     │
 │                                                                 │
 │    These classes are injected into the app classloader           │
 │    so inlined advice code can resolve them at runtime.           │
+│    Nested classes must be listed too. A nested class resolved    │
+│    from the bootstrap copy fails private access with             │
+│    IllegalAccessError and can drop the span.                     │
 └──────────────────────────────┬──────────────────────────────────┘
                                │
                                ▼
@@ -385,6 +390,17 @@ JVM Start
 │                                                                 │
 │    Result: OrderServiceImpl.createOrder() now has               │
 │    span creation code embedded in its bytecode                  │
+└──────────────────────────────┬──────────────────────────────────┘
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ 6. Catch-up retransform                                         │
+│                                                                 │
+│    Spring may load *ServiceImpl and CGLIB proxies without       │
+│    passing through the ByteBuddy transformer (reentrancy).      │
+│    ConfigManager retransforms classes already loaded that       │
+│    match the same rules, about 5s, 15s, and 35s after start.    │
+│    Log: "Catch-up retransform complete"                         │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -453,27 +469,31 @@ Config entry:       packageName = "com.myapp.service", recursive = true
             │                                   │
             │ annotations = ["...Service"]      │
             │                                   │
-            │ isAnnotatedWith(named(            │
-            │   "org.springframework.           │
-            │    stereotype.Service"))          │
-            │                                   │
-            │ OrderServiceImpl has @Service?    │
+            │ The class or a superclass has    │
+            │ @Service? CGLIB proxies inherit   │
+            │ the annotation from the target.   │
             │   YES → PASS ✓                    │
-            │   NO  → FAIL ✗                    │
+            │   NO  → continue to interface     │
+            │         hierarchy matching        │
             └──────────────┬────────────────────┘
                            │
                            ▼
             ┌───────────────────────────────────┐
             │ Step 3: Method selection          │
             │                                   │
-            │ transform() applies advice to:    │
-            │ • All declared methods            │
-            │ • Excluding constructors          │
-            │ • Excluding synthetic methods     │
+            │ Advice applies to:                │
+            │ • Non-constructor methods         │
+            │ • Not equals/hashCode/toString    │
+            │ • Not CGLIB$/FastClass internals  │
             │                                   │
-            │ isDeclaredBy(target)              │
-            │   .and(not(isConstructor()))      │
-            │   .and(not(isSynthetic()))        │
+            │ Synthetic and bridge methods are  │
+            │ skipped, except on                │
+            │ $$SpringCGLIB$$ proxies, where    │
+            │ overridden business methods may   │
+            │ be marked synthetic.              │
+            │                                   │
+            │ The configured interface type     │
+            │ itself is not advised.            │
             └───────────────────────────────────┘
 ```
 
@@ -499,7 +519,7 @@ OrderServiceImpl.createOrder(orderRequest) is called
 │     GlobalOpenTelemetry.getTracer("dynamic-instrumentation")    │
 │                                                                 │
 │  3. Build span name                                             │
-│     "OrderServiceImpl.createOrder"                              │
+│     Strip $$ proxy suffix, then "OrderServiceImpl.createOrder" │
 │                                                                 │
 │  4. Create span                                                 │
 │     tracer.spanBuilder("OrderServiceImpl.createOrder")          │

@@ -50,15 +50,18 @@ docker run -d --name jaeger \
 
 # Or manually
 mvn clean package -DskipTests
-java \
+OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none java \
   -javaagent:/path/to/opentelemetry-javaagent.jar \
   -javaagent:../../target/dynamic-instrumentation-agent-1.1.0.jar \
   -Dotel.javaagent.extensions=../../target/dynamic-instrumentation-agent-1.1.0.jar \
   -Dinstrumentation.config.path=src/main/resources/instrumentation.json \
   -Dotel.service.name=sample-spring-webmvc \
   -Dotel.exporter.otlp.endpoint=http://localhost:4317 \
+  -Dotel.exporter.otlp.protocol=grpc \
   -jar target/sample-spring-webmvc-1.0.0.jar
 ```
+
+Jaeger all-in-one does not accept OTLP logs or metrics. The two exporter variables keep startup logs free of `UNIMPLEMENTED`. Wait for `Catch-up retransform complete` (about 5 seconds after start) before calling the API, so Spring service proxies are instrumented.
 
 ### 3. Test the API
 
@@ -124,28 +127,32 @@ When you create an order, you should see spans like:
 ```
 POST /api/orders
 └── OrderController.createOrder
-    └── OrderService.createOrder
+    └── OrderServiceImpl.createOrder
+        ├── code.namespace = com.otel.sample.webmvc.service.impl.OrderServiceImpl
+        ├── code.instrumented.interface = com.otel.sample.webmvc.service.OrderService
         ├── app.order.customer_id = 1
         ├── app.order.item_count = 1
         │
         │  (return value attributes)
         ├── app.order.created_id = 1
-        ├── app.order.order_number = ORD-2024-XXXXXXXX
+        ├── app.order.order_number = ORD-2026-XXXXXXXX
         ├── app.order.status = PENDING
-        ├── app.order.total = 65.98
+        ├── app.order.total = 80.978
         │
-        ├── CustomerService.getCustomerById
-        │   └── app.customer.requested_id = 1
-        │
-        ├── PaymentService.calculateShipping
+        ├── OrderServiceImpl.calculateSubtotal
+        ├── OrderServiceImpl.generateOrderNumber
+        ├── CustomerRepository.findById
+        ├── PaymentServiceImpl.calculateShipping
         │   ├── app.shipping.zipcode = 10001
         │   └── app.shipping.order_total = 59.98
-        │
-        └── PaymentService.processPaymentAsync (async)
+        ├── OrderRepository.save
+        └── PaymentServiceImpl.processPaymentAsync
             ├── app.payment.order_id = 1
             ├── app.payment.amount = 65.98
             └── app.payment.method = CREDIT_CARD
 ```
+
+Span names use the implementation class. Spring CGLIB proxy suffixes are removed. `app.order.item_count` comes from the chained call `getItems.size`, and `app.order.status` from `getStatus.name`.
 
 ## H2 Console
 

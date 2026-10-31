@@ -337,7 +337,7 @@ POST /api/orders
 │   ├── code.namespace: com.otel.sample.webmvc.controller.OrderController
 │   └── code.function: createOrder
 │
-├── OrderService.createOrder
+├── OrderServiceImpl.createOrder
 │   ├── code.namespace: com.otel.sample.webmvc.service.impl.OrderServiceImpl
 │   ├── code.function: createOrder
 │   │
@@ -351,16 +351,15 @@ POST /api/orders
 │   ├── app.order.status: PENDING
 │   ├── app.order.total: 65.98
 │   │
-│   ├── CustomerService.getCustomerById
-│   │   └── app.customer.requested_id: 1
+│   ├── CustomerRepository.findById
 │   │
-│   ├── PaymentService.calculateShipping
+│   ├── PaymentServiceImpl.calculateShipping
 │   │   ├── app.shipping.zipcode: 10001
 │   │   └── app.shipping.order_total: 59.98
 │   │
 │   └── OrderRepository.save
 │
-└── PaymentService.processPaymentAsync (async)
+└── PaymentServiceImpl.processPaymentAsync (async)
     ├── app.payment.order_id: 1
     ├── app.payment.amount: 65.98
     └── app.payment.method: CREDIT_CARD

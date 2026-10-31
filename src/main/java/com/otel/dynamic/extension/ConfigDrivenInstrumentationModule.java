@@ -118,7 +118,8 @@ public class ConfigDrivenInstrumentationModule extends InstrumentationModule {
                 "com.otel.dynamic.agent.DynamicInstrumentationConfig$AttributeRule",
                 "com.otel.dynamic.agent.DynamicInstrumentationConfig$RuleMatch",
                 "com.otel.dynamic.agent.DynamicInstrumentationConfig$ReturnValueRule",
-                "com.otel.dynamic.util.ReflectionHelper"
+                "com.otel.dynamic.util.ReflectionHelper",
+                "com.otel.dynamic.util.ReflectionHelper$MethodKey"
         );
     }
 }

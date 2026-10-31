@@ -53,6 +53,8 @@ docker/configs/instrumentation.json.local
 
 # Binary agent JARs (downloaded, not source)
 docker/opentelemetry-javaagent.jar
+sample-projects/.otel-agent/
+sample-projects/**/BOOT-INF/
 
 # AI assistants
 .claude/
