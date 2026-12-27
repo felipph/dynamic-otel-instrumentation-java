@@ -8,6 +8,8 @@ set -e
 BASE_URL="${1:-http://localhost:8081}"
 JAEGER_URL="${JAEGER_URL:-http://localhost:16686}"
 SERVICE_NAME="sample-spring-webflux"
+RUN_ID="$(date +%s)-$$-$RANDOM"
+PRODUCT_SKU="REACTIVE-${RUN_ID}"
 
 # Colors
 RED='\033[0;31m'
@@ -16,15 +18,15 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
-log_test() { echo -e "${BLUE}[TEST]${NC} $1"; }
-log_pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
-log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
+log_info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
+log_test() { echo -e "${BLUE}[TEST]${NC} $1" >&2; }
+log_pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
+log_fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
 # Check if application is running
 check_app() {
     log_test "Checking if application is running..."
-    if curl -s "$BASE_URL/api/products" > /dev/null 2>&1; then
+    if curl -sf "$BASE_URL/api/products" > /dev/null 2>&1; then
         log_pass "Application is running at $BASE_URL"
         return 0
     else
@@ -40,10 +42,10 @@ test_products() {
 
     # Create product
     log_test "Creating product (reactive)..."
-    PRODUCT_RESPONSE=$(curl -s -X POST "$BASE_URL/api/products" \
+    PRODUCT_RESPONSE=$(curl -sf -X POST "$BASE_URL/api/products" \
         -H "Content-Type: application/json" \
         -d '{
-            "sku": "REACTIVE-001",
+            "sku": "'"$PRODUCT_SKU"'",
             "name": "Reactive Test Product",
             "description": "A reactive product for testing",
             "price": 49.99,
@@ -61,27 +63,28 @@ test_products() {
 
     # Get product by ID
     log_test "Fetching product by ID (Mono)..."
-    curl -s "$BASE_URL/api/products/$PRODUCT_ID" | grep -q "Reactive Test Product" && \
-        log_pass "Product fetched successfully (Mono)" || log_fail "Failed to fetch product"
+    curl -sf "$BASE_URL/api/products/$PRODUCT_ID" | grep -q "Reactive Test Product" && \
+        log_pass "Product fetched successfully (Mono)" || { log_fail "Failed to fetch product"; return 1; }
 
     # Get product by SKU
     log_test "Fetching product by SKU..."
-    curl -s "$BASE_URL/api/products/sku/REACTIVE-001" | grep -q "REACTIVE-001" && \
-        log_pass "Product fetched by SKU" || log_fail "Failed to fetch by SKU"
+    curl -sf "$BASE_URL/api/products/sku/$PRODUCT_SKU" | grep -q "$PRODUCT_SKU" && \
+        log_pass "Product fetched by SKU" || { log_fail "Failed to fetch by SKU"; return 1; }
 
     # Get all products (Flux)
     log_test "Fetching all products (Flux)..."
-    PRODUCTS=$(curl -s "$BASE_URL/api/products")
-    if echo "$PRODUCTS" | grep -q "REACTIVE-001"; then
+    PRODUCTS=$(curl -sf "$BASE_URL/api/products")
+    if echo "$PRODUCTS" | grep -q "$PRODUCT_SKU"; then
         log_pass "Products list fetched (Flux)"
     else
         log_fail "Failed to fetch products"
+        return 1
     fi
 
     # Get available products
     log_test "Fetching available products (stock > 0)..."
-    curl -s "$BASE_URL/api/products/available" | grep -q "Reactive Test Product" && \
-        log_pass "Available products fetched" || log_fail "Failed to fetch available products"
+    curl -sf "$BASE_URL/api/products/available" | grep -q "Reactive Test Product" && \
+        log_pass "Available products fetched" || { log_fail "Failed to fetch available products"; return 1; }
 
     echo "$PRODUCT_ID"
 }
@@ -93,17 +96,18 @@ test_stock_update() {
 
     # Update stock
     log_test "Updating stock (decrease by 5)..."
-    curl -s -X PATCH "$BASE_URL/api/products/$PRODUCT_ID/stock?quantity=-5" && \
-        log_pass "Stock updated" || log_fail "Failed to update stock"
+    curl -sf -X PATCH "$BASE_URL/api/products/$PRODUCT_ID/stock?quantity=-5" > /dev/null && \
+        log_pass "Stock updated" || { log_fail "Failed to update stock"; return 1; }
 
     # Verify stock
-    PRODUCT=$(curl -s "$BASE_URL/api/products/$PRODUCT_ID")
+    PRODUCT=$(curl -sf "$BASE_URL/api/products/$PRODUCT_ID")
     STOCK=$(echo "$PRODUCT" | grep -o '"stockQuantity":[0-9]*' | cut -d: -f2)
 
     if [ "$STOCK" = "45" ]; then
         log_pass "Stock correctly updated to 45"
     else
-        log_info "Stock is $STOCK (may vary if tests ran multiple times)"
+        log_fail "Stock is $STOCK, expected 45"
+        return 1
     fi
 }
 
@@ -116,7 +120,7 @@ test_errors() {
     RESPONSE=$(curl -s -w "\n%{http_code}" "$BASE_URL/api/products/99999")
     HTTP_CODE=$(echo "$RESPONSE" | tail -1)
 
-    if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "500" ]; then
+    if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "400" ] || [ "$HTTP_CODE" = "500" ]; then
         log_pass "Error handling works (HTTP $HTTP_CODE)"
     else
         log_info "Got HTTP $HTTP_CODE for non-existent product"
@@ -126,13 +130,14 @@ test_errors() {
     log_test "Creating product with duplicate SKU..."
     RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$BASE_URL/api/products" \
         -H "Content-Type: application/json" \
-        -d '{"sku":"REACTIVE-001","name":"Duplicate","price":10.00}')
+        -d '{"sku":"'"$PRODUCT_SKU"'","name":"Duplicate","price":10.00}')
     HTTP_CODE=$(echo "$RESPONSE" | tail -1)
 
     if [ "$HTTP_CODE" = "400" ] || [ "$HTTP_CODE" = "500" ]; then
         log_pass "Duplicate SKU rejected (HTTP $HTTP_CODE)"
     else
-        log_info "Duplicate SKU response: HTTP $HTTP_CODE"
+        log_fail "Duplicate SKU response: HTTP $HTTP_CODE"
+        return 1
     fi
 }
 
@@ -144,7 +149,7 @@ check_traces() {
 
     log_test "Looking for traces in Jaeger..."
 
-    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=5")
+    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=5" || true)
 
     if echo "$TRACES" | grep -q '"traceID"'; then
         TRACE_COUNT=$(echo "$TRACES" | grep -o '"traceID"' | wc -l)
@@ -165,18 +170,17 @@ check_traces() {
 
         log_info "View traces at: $JAEGER_URL/search?service=$SERVICE_NAME"
     else
-        log_fail "No traces found in Jaeger"
-        log_info "Make sure Jaeger is running"
+        log_info "No traces found in Jaeger (optional when Jaeger/Docker is not running)"
     fi
 }
 
 # Main test flow
 main() {
-    echo ""
-    echo "========================================"
-    echo "  Testing sample-spring-webflux"
-    echo "========================================"
-    echo ""
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Testing sample-spring-webflux" >&2
+    echo "========================================" >&2
+    echo "" >&2
 
     check_app || exit 1
 
@@ -184,13 +188,13 @@ main() {
     test_stock_update "$PRODUCT_ID"
     test_errors
 
-    echo ""
+    echo "" >&2
     check_traces
 
-    echo ""
-    echo "========================================"
-    echo "  Test Complete"
-    echo "========================================"
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Test Complete" >&2
+    echo "========================================" >&2
 }
 
 main "$@"

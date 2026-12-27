@@ -8,6 +8,9 @@ set -e
 BASE_URL="${1:-http://localhost:8080}"
 JAEGER_URL="${JAEGER_URL:-http://localhost:16686}"
 SERVICE_NAME="sample-spring-webmvc"
+RUN_ID="$(date +%s)-$$-$RANDOM"
+CUSTOMER_EMAIL="john.doe.${RUN_ID}@example.com"
+PRODUCT_SKU="TEST-SKU-${RUN_ID}"
 
 # Colors
 RED='\033[0;31m'
@@ -16,15 +19,15 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
-log_test() { echo -e "${BLUE}[TEST]${NC} $1"; }
-log_pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
-log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
+log_info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
+log_test() { echo -e "${BLUE}[TEST]${NC} $1" >&2; }
+log_pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
+log_fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
 # Check if application is running
 check_app() {
     log_test "Checking if application is running..."
-    if curl -s "$BASE_URL/actuator/health" > /dev/null 2>&1 || curl -s "$BASE_URL/api/customers" > /dev/null 2>&1; then
+    if curl -sf "$BASE_URL/api/products" > /dev/null 2>&1; then
         log_pass "Application is running at $BASE_URL"
         return 0
     else
@@ -40,12 +43,12 @@ test_customers() {
 
     # Create customer
     log_test "Creating customer..."
-    CUSTOMER_RESPONSE=$(curl -s -X POST "$BASE_URL/api/customers" \
+    CUSTOMER_RESPONSE=$(curl -sf -X POST "$BASE_URL/api/customers" \
         -H "Content-Type: application/json" \
         -d '{
             "firstName": "John",
             "lastName": "Doe",
-            "email": "john.doe.test@example.com",
+            "email": "'"$CUSTOMER_EMAIL"'",
             "phone": "+1-555-0100",
             "address": {
                 "street": "123 Main St",
@@ -67,13 +70,13 @@ test_customers() {
 
     # Get customer
     log_test "Fetching customer by ID..."
-    curl -s "$BASE_URL/api/customers/$CUSTOMER_ID" | grep -q "john.doe.test@example.com" && \
-        log_pass "Customer fetched successfully" || log_fail "Failed to fetch customer"
+    curl -sf "$BASE_URL/api/customers/$CUSTOMER_ID" | grep -q "$CUSTOMER_EMAIL" && \
+        log_pass "Customer fetched successfully" || { log_fail "Failed to fetch customer"; return 1; }
 
     # Get all customers
     log_test "Fetching all customers..."
-    curl -s "$BASE_URL/api/customers" | grep -q "john.doe.test" && \
-        log_pass "Customers list fetched" || log_fail "Failed to fetch customers"
+    curl -sf "$BASE_URL/api/customers" | grep -q "$CUSTOMER_EMAIL" && \
+        log_pass "Customers list fetched" || { log_fail "Failed to fetch customers"; return 1; }
 
     echo "$CUSTOMER_ID"
 }
@@ -84,10 +87,10 @@ test_products() {
 
     # Create product
     log_test "Creating product..."
-    PRODUCT_RESPONSE=$(curl -s -X POST "$BASE_URL/api/products" \
+    PRODUCT_RESPONSE=$(curl -sf -X POST "$BASE_URL/api/products" \
         -H "Content-Type: application/json" \
         -d '{
-            "sku": "TEST-SKU-001",
+            "sku": "'"$PRODUCT_SKU"'",
             "name": "Test Product",
             "description": "A test product for instrumentation",
             "price": 29.99,
@@ -105,13 +108,13 @@ test_products() {
 
     # Get product
     log_test "Fetching product by ID..."
-    curl -s "$BASE_URL/api/products/$PRODUCT_ID" | grep -q "Test Product" && \
-        log_pass "Product fetched successfully" || log_fail "Failed to fetch product"
+    curl -sf "$BASE_URL/api/products/$PRODUCT_ID" | grep -q "Test Product" && \
+        log_pass "Product fetched successfully" || { log_fail "Failed to fetch product"; return 1; }
 
     # Get all products
     log_test "Fetching all products..."
-    curl -s "$BASE_URL/api/products" | grep -q "TEST-SKU" && \
-        log_pass "Products list fetched" || log_fail "Failed to fetch products"
+    curl -sf "$BASE_URL/api/products" | grep -q "$PRODUCT_SKU" && \
+        log_pass "Products list fetched" || { log_fail "Failed to fetch products"; return 1; }
 
     echo "$PRODUCT_ID"
 }
@@ -123,14 +126,14 @@ test_orders() {
 
     # Create order
     log_test "Creating order..."
-    ORDER_RESPONSE=$(curl -s -X POST "$BASE_URL/api/orders" \
+    ORDER_RESPONSE=$(curl -sf -X POST "$BASE_URL/api/orders" \
         -H "Content-Type: application/json" \
         -d '{
             "customerId": '$CUSTOMER_ID',
             "items": [
                 {
                     "productName": "Test Product",
-                    "sku": "TEST-SKU-001",
+                    "sku": "'"$PRODUCT_SKU"'",
                     "quantity": 2,
                     "unitPrice": 29.99
                 }
@@ -146,10 +149,22 @@ test_orders() {
         return 1
     fi
 
-    # Get order
+    # Get order by ID — must be HTTP 2xx with JSON
     log_test "Fetching order by ID..."
-    curl -s "$BASE_URL/api/orders/$ORDER_ID" | grep -q "PENDING" && \
-        log_pass "Order fetched successfully" || log_fail "Failed to fetch order"
+    ORDER_GET=$(curl -sf "$BASE_URL/api/orders/$ORDER_ID") || {
+        log_fail "GET $BASE_URL/api/orders/$ORDER_ID returned non-2xx"
+        return 1
+    }
+    echo "$ORDER_GET" | grep -q "PENDING" && \
+        log_pass "Order fetched successfully" || { log_fail "Failed to fetch order: $ORDER_GET"; return 1; }
+
+    # List orders — must be HTTP 2xx
+    log_test "Fetching all orders..."
+    curl -sf "$BASE_URL/api/orders" > /dev/null || {
+        log_fail "GET $BASE_URL/api/orders returned non-2xx"
+        return 1
+    }
+    log_pass "Orders list fetched"
 
     echo "$ORDER_ID"
 }
@@ -161,18 +176,24 @@ test_payments() {
 
     # Process payment (async)
     log_test "Triggering async payment processing..."
-    curl -s -X POST "$BASE_URL/api/payments/process?orderId=$ORDER_ID&amount=65.98&paymentMethod=CREDIT_CARD" | grep -q "202" && \
-        log_pass "Payment processing triggered (async)" || log_info "Payment endpoint returned (may be 202 Accepted)"
+    HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+        "$BASE_URL/api/payments/process?orderId=$ORDER_ID&amount=65.98&paymentMethod=CREDIT_CARD")
+    if [ "$HTTP_STATUS" = "202" ]; then
+        log_pass "Payment processing triggered (async)"
+    else
+        log_fail "Payment endpoint returned HTTP $HTTP_STATUS"
+        return 1
+    fi
 
     # Calculate shipping
     log_test "Calculating shipping..."
-    SHIPPING=$(curl -s "$BASE_URL/api/payments/shipping?zipCode=10001&total=100.00")
+    SHIPPING=$(curl -sf "$BASE_URL/api/payments/shipping?zipCode=10001&total=100.00")
     log_pass "Shipping calculated: $SHIPPING"
 
     # Validate payment method
     log_test "Validating payment method..."
-    curl -s "$BASE_URL/api/payments/validate?method=CREDIT_CARD" | grep -q "true" && \
-        log_pass "Payment validation works" || log_fail "Payment validation failed"
+    curl -sf "$BASE_URL/api/payments/validate?method=CREDIT_CARD" | grep -q "true" && \
+        log_pass "Payment validation works" || { log_fail "Payment validation failed"; return 1; }
 }
 
 # Check traces in Jaeger
@@ -184,7 +205,7 @@ check_traces() {
     log_test "Looking for traces in Jaeger..."
 
     # Query Jaeger API for traces
-    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=5")
+    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=5" || true)
 
     if echo "$TRACES" | grep -q '"traceID"'; then
         TRACE_COUNT=$(echo "$TRACES" | grep -o '"traceID"' | wc -l)
@@ -217,18 +238,18 @@ check_traces() {
 
         log_info "View traces at: $JAEGER_URL/search?service=$SERVICE_NAME"
     else
-        log_fail "No traces found in Jaeger"
+        log_info "No traces found in Jaeger (optional when Jaeger/Docker is not running)"
         log_info "Make sure Jaeger is running: docker run -d -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one:latest"
     fi
 }
 
 # Main test flow
 main() {
-    echo ""
-    echo "========================================"
-    echo "  Testing sample-spring-webmvc"
-    echo "========================================"
-    echo ""
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Testing sample-spring-webmvc" >&2
+    echo "========================================" >&2
+    echo "" >&2
 
     check_app || exit 1
 
@@ -237,13 +258,13 @@ main() {
     ORDER_ID=$(test_orders "$CUSTOMER_ID")
     test_payments "$ORDER_ID"
 
-    echo ""
+    echo "" >&2
     check_traces
 
-    echo ""
-    echo "========================================"
-    echo "  Test Complete"
-    echo "========================================"
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Test Complete" >&2
+    echo "========================================" >&2
 }
 
 main "$@"

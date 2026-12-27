@@ -2,7 +2,7 @@
 
 # Master test script - Runs tests for all sample projects
 # Usage: ./test-all.sh [project]
-#   project: webmvc | webflux | batch | all (default)
+#   project: webmvc | webflux | batch | microservices | all (default)
 
 set -e
 
@@ -68,14 +68,27 @@ test_batch() {
     fi
 }
 
+test_microservices() {
+    echo ""
+    echo "=========================================="
+    echo "  Testing sample-microservices (port 8080)"
+    echo "=========================================="
+    if [ -f "$SCRIPT_DIR/sample-microservices/scripts/test.sh" ]; then
+        "$SCRIPT_DIR/sample-microservices/scripts/test.sh"
+    else
+        echo -e "${RED}[ERROR] Test script not found${NC}"
+    fi
+}
+
 show_usage() {
     echo "Usage: $0 [project]"
     echo ""
     echo "Projects:"
-    echo "  webmvc   - Test Spring WebMVC sample (port 8080)"
-    echo "  webflux  - Test Spring WebFlux sample (port 8081)"
-    echo "  batch    - Test Spring Batch sample (port 8082)"
-    echo "  all      - Test all projects (default)"
+    echo "  webmvc         - Test Spring WebMVC sample (port 8080)"
+    echo "  webflux        - Test Spring WebFlux sample (port 8081)"
+    echo "  batch          - Test Spring Batch sample (port 8082)"
+    echo "  microservices  - Test Microservices sample (port 8080)"
+    echo "  all            - Test all projects (default)"
     echo ""
     echo "Prerequisites:"
     echo "  1. Build the extension: mvn clean package -DskipTests"
@@ -101,11 +114,16 @@ case "$PROJECT" in
         check_jaeger || true
         test_batch
         ;;
+    microservices)
+        check_jaeger || true
+        test_microservices
+        ;;
     all)
         check_jaeger || true
         test_webmvc
         test_webflux
         test_batch
+        test_microservices
         ;;
     -h|--help|help)
         show_usage

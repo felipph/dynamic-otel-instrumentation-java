@@ -45,7 +45,7 @@ docker --version
 | 16686 | Jaeger UI |
 | 4317 | OTLP gRPC (Jaeger) |
 | 4318 | OTLP HTTP (Jaeger) |
-| 8080 | sample-spring-webmvc |
+| 8080 | sample-spring-webmvc (or sample-microservices) |
 | 8081 | sample-spring-webflux |
 | 8082 | sample-spring-batch |
 
@@ -87,6 +87,8 @@ cd sample-projects/sample-spring-webmvc && ./scripts/start.sh
 cd sample-projects/sample-spring-webflux && ./scripts/start.sh
 # or
 cd sample-projects/sample-spring-batch && ./scripts/start.sh
+# or
+cd sample-projects/sample-microservices && ./scripts/run.sh 8080
 ```
 
 ### Step 4: Run Tests
@@ -192,6 +194,32 @@ Select the service name (e.g., `sample-spring-webmvc`) and click "Find Traces".
 
 ---
 
+### sample-microservices
+
+**Technologies:** Spring Web, Spring AMQP (RabbitMQ), Actuator
+
+**Port:** 8080 (second instance often on 8081)
+
+**Endpoints:**
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/health` | Health check |
+| GET | `/api/info` | Service info |
+| POST | `/api/orders` | Create order |
+| GET | `/api/orders` | List orders |
+| GET | `/api/orders/{id}` | Get order |
+| GET | `/api/orders/stats` | Processing stats |
+
+**Demonstrates:**
+- HTTP request instrumentation
+- RabbitMQ publish/consume (optional for HTTP smoke)
+- Multi-instance processing
+
+HTTP smoke works without Docker/RabbitMQ when `management.health.rabbit.enabled=false` (the default). Publish failures are logged and the order remains `CREATED`.
+
+---
+
 ## Running the Projects
 
 ### Individual Project Startup
@@ -214,7 +242,30 @@ cd sample-projects/sample-spring-webflux
 # Batch
 cd sample-projects/sample-spring-batch
 ./scripts/start.sh
+
+# Microservices
+cd sample-projects/sample-microservices
+./scripts/run.sh 8080
 ```
+
+### WebMVC WAR (`-Pjboss`)
+
+Default packaging remains the executable fat-jar:
+
+```bash
+cd sample-projects/sample-spring-webmvc
+mvn clean package -DskipTests
+# target/sample-spring-webmvc-1.0.0.jar
+```
+
+To deploy on WildFly / JBoss EAP 8 (Jakarta EE 10):
+
+```bash
+mvn clean package -Pjboss -DskipTests
+# target/sample-spring-webmvc.war
+```
+
+After deploy, use the context path `/sample-spring-webmvc` (for example `http://localhost:8080/sample-spring-webmvc/api/products`).
 
 ### Environment Variables
 
@@ -246,6 +297,9 @@ cd sample-projects/sample-spring-webflux && ./scripts/start.sh
 
 # Terminal 3
 cd sample-projects/sample-spring-batch && ./scripts/start.sh
+
+# Terminal 4 (use a free port; default 8080 clashes with webmvc)
+cd sample-projects/sample-microservices && ./scripts/run.sh 8083
 ```
 
 ---
@@ -279,6 +333,7 @@ cd sample-projects
 ./test-all.sh webmvc
 ./test-all.sh webflux
 ./test-all.sh batch
+./test-all.sh microservices
 ```
 
 ### What Tests Verify
@@ -401,7 +456,8 @@ Each project has its own configuration file:
 sample-projects/
 ├── sample-spring-webmvc/src/main/resources/instrumentation.json
 ├── sample-spring-webflux/src/main/resources/instrumentation.json
-└── sample-spring-batch/src/main/resources/instrumentation.json
+├── sample-spring-batch/src/main/resources/instrumentation.json
+└── sample-microservices/config/instrumentation.json
 ```
 
 ### Adding New Attributes
