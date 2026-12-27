@@ -8,6 +8,7 @@
 #   WILDFLY_HOME   default /tmp/wildfly-env/wildfly
 #                  (baixa WildFly 35.0.1.Final se o diretório não existir)
 #   STANDALONE_CONF  cópia de standalone.conf (default: work dir)
+#                    No Unix o WildFly lê RUN_CONF, não STANDALONE_CONF.
 #   PORT_OFFSET    default 0 (HTTP 8080). Use 20000 para HTTP 28080.
 #   JAVA_HOME      preferencialmente JDK 21
 #
@@ -194,10 +195,13 @@ start_wildfly() {
     cp "$WAR_PATH" "$WILDFLY_HOME/standalone/deployments/sample-spring-webmvc.war"
 
     export JAVA_HOME="${JAVA_HOME:-}"
-    export OTEL_TRACES_EXPORTER="${OTEL_TRACES_EXPORTER:-logging}"
+    # logging-otlp imprime scope.version e parentSpanId no stdout do servidor.
+    export OTEL_TRACES_EXPORTER="${OTEL_TRACES_EXPORTER:-logging-otlp}"
     export OTEL_METRICS_EXPORTER=none
     export OTEL_LOGS_EXPORTER=none
     export OTEL_SERVICE_NAME=sample-spring-webmvc
+    # standalone.sh no Unix sourceia RUN_CONF; STANDALONE_CONF é só o .bat.
+    export RUN_CONF="$CONF_COPY"
     export STANDALONE_CONF="$CONF_COPY"
 
     log "Iniciando WildFly (HTTP ${HTTP_PORT}, management ${MGMT_PORT})..."
@@ -210,8 +214,27 @@ start_wildfly() {
     wait_http "$BASE_URL/api/products" 90 || fail "WildFly não respondeu em $BASE_URL"
     log "Aplicação no ar: $BASE_URL"
 
+    assert_agents_loaded
+
     log "Aguardando catch-up retransform (~35s)..."
     sleep 36
+}
+
+assert_agents_loaded() {
+    local pid cmdline
+    pid="$(find_wildfly_java_pid)"
+    cmdline="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    echo "$cmdline" | grep -F -q -- "-javaagent:${OTEL_AGENT_PATH}" \
+        || fail "OTel Java Agent ausente na JVM — RUN_CONF/standalone.conf não foi aplicado"
+    echo "$cmdline" | grep -F -q -- "-javaagent:${AGENT_JAR}" \
+        || fail "Dynamic agent ausente na JVM — RUN_CONF/standalone.conf não foi aplicado"
+    grep -F -q "org.jboss.logmanager.LogManager" "$WILDFLY_HOME/standalone/log/server.log" \
+        || fail "LogManager não aparece no server.log"
+    if grep -E -q "Failed to deploy|SLF4J: Failed to load class|LoggerFactory is not a Logback" \
+        "$WILDFLY_HOME/standalone/log/server.log" "$LOG_FILE"; then
+        fail "Deploy falhou ou houve erro de SLF4J/Logback"
+    fi
+    log "OK  agents na JVM, LogManager ativo, deploy sem erro SLF4J/Logback"
 }
 
 run_sample_tests() {
@@ -244,6 +267,7 @@ verify_spans() {
     assert_log_contains "app.order.item_count" "atributo app.order.item_count"
     assert_log_contains "app.customer.created_id" "atributo app.customer.created_id"
     assert_log_contains "PaymentServiceImpl.processPaymentAsync" "span @Async"
+    assert_log_contains '"version":"1.2.0"' "scope.version 1.2.0"
     if grep -F -q "<clinit>" "$LOG_FILE"; then
         fail "Encontrado span <clinit> nos logs — o filtro de static initializer falhou"
     fi
