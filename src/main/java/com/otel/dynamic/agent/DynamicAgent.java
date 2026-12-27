@@ -34,7 +34,7 @@ public class DynamicAgent {
             
             System.out.println("[DynamicAgent] Instrumentation instance registered in bootstrap classloader");
             
-        } catch (Exception e) {
+        } catch (Throwable e) {
             System.err.println("[DynamicAgent] Failed to setup instrumentation: " + e.getMessage());
             e.printStackTrace();
         }

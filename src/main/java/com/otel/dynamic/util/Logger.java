@@ -9,7 +9,7 @@ package com.otel.dynamic.util;
 public class Logger {
 
     private static final String PREFIX = "[DynamicInstrumentation] ";
-    private static boolean debugEnabled = false;
+    private static volatile boolean debugEnabled = false;
 
     /**
      * Enable or disable debug logging
