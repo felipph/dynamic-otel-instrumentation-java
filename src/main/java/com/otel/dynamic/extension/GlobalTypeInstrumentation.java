@@ -1,6 +1,8 @@
 package com.otel.dynamic.extension;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import com.otel.dynamic.config.ConfigurationManager;
 import com.otel.dynamic.config.model.PackageConfig;
@@ -73,52 +75,64 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
         };
     }
 
+    /**
+     * Method matcher used by {@link #transform(TypeTransformer)}. Package-private so
+     * unit tests can evaluate matching with {@code TypeDescription.ForLoadedType}.
+     */
+    ElementMatcher<MethodDescription> methodMatcher() {
+        return new ElementMatcher.Junction.AbstractBase<MethodDescription>() {
+            @Override
+            public boolean matches(MethodDescription target) {
+                if (target.isConstructor() || target.isTypeInitializer()) {
+                    return false;
+                }
+
+                String methodName = target.getName();
+                String ownerName = target.getDeclaringType().asErasure().getName();
+
+                // Skip synthetic/bridge methods, except on Spring CGLIB proxies where
+                // overridden business methods may be marked synthetic.
+                boolean springProxy = ownerName.contains("$$SpringCGLIB$$")
+                        || ownerName.contains("$$EnhancerBySpringCGLIB$$");
+                if (!springProxy && (target.isSynthetic() || target.isBridge())) {
+                    return false;
+                }
+
+                if (methodName.equals("equals") || methodName.equals("hashCode") ||
+                    methodName.equals("toString") || methodName.equals("getClass") ||
+                    methodName.startsWith("CGLIB$") || methodName.startsWith("FastClass")) {
+                    return false;
+                }
+
+                TypeDescription declaringType = target.getDeclaringType().asErasure();
+                String declaringClassName = declaringType.getName();
+
+                // 1. Explicit method configuration only. Package membership is handled
+                //    in step 2 so publicOnly and annotation filters still apply.
+                if (ConfigurationManager.getInstance().getConfigFor(declaringClassName, methodName) != null) {
+                    return !shouldSkipAbstractMethod(declaringType, methodName);
+                }
+
+                // 2. Package-level (annotation check walks superclasses for CGLIB)
+                PackageConfig pkgConfig = ConfigurationManager.getInstance()
+                        .getMatchingPackageConfig(declaringClassName);
+                if (pkgConfig != null && matchesPackageAnnotations(declaringType, pkgConfig)) {
+                    if (!pkgConfig.isPublicOnly() || target.isPublic()) {
+                        return true;
+                    }
+                    // publicOnly && non-public: fall through to interface hierarchy
+                }
+
+                // 3. Interface hierarchy
+                return matchesConfiguredInterfaceMethod(declaringType, methodName);
+            }
+        };
+    }
+
     @Override
     public void transform(TypeTransformer typeTransformer) {
         typeTransformer.applyAdviceToMethod(
-            new ElementMatcher.Junction.AbstractBase<MethodDescription>() {
-                @Override
-                public boolean matches(MethodDescription target) {
-                    if (target.isConstructor()) {
-                        return false;
-                    }
-
-                    String methodName = target.getName();
-                    String ownerName = target.getDeclaringType().asErasure().getName();
-
-                    // Skip synthetic/bridge methods, except on Spring CGLIB proxies where
-                    // overridden business methods may be marked synthetic.
-                    boolean springProxy = ownerName.contains("$$SpringCGLIB$$")
-                            || ownerName.contains("$$EnhancerBySpringCGLIB$$");
-                    if (!springProxy && (target.isSynthetic() || target.isBridge())) {
-                        return false;
-                    }
-
-                    if (methodName.equals("equals") || methodName.equals("hashCode") ||
-                        methodName.equals("toString") || methodName.equals("getClass") ||
-                        methodName.startsWith("CGLIB$") || methodName.startsWith("FastClass")) {
-                        return false;
-                    }
-
-                    TypeDescription declaringType = target.getDeclaringType().asErasure();
-                    String declaringClassName = declaringType.getName();
-
-                    // 1. Explicit method configuration
-                    if (ConfigurationManager.getInstance().isMethodInstrumented(declaringClassName, methodName)) {
-                        return !shouldSkipAbstractMethod(declaringType, methodName);
-                    }
-
-                    // 2. Package-level (annotation check walks superclasses for CGLIB)
-                    PackageConfig pkgConfig = ConfigurationManager.getInstance()
-                            .getMatchingPackageConfig(declaringClassName);
-                    if (pkgConfig != null && matchesPackageAnnotations(declaringType, pkgConfig)) {
-                        return true;
-                    }
-
-                    // 3. Interface hierarchy
-                    return matchesConfiguredInterfaceMethod(declaringType, methodName);
-                }
-            },
+            methodMatcher(),
             DynamicAdvice.class.getName()
         );
     }
@@ -142,7 +156,8 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
 
     /**
      * True if this type implements (directly or via superclass) an interface that has
-     * explicit instrumentation configuration.
+     * explicit instrumentation configuration. Superinterfaces are walked recursively
+     * because Byte Buddy {@code getInterfaces()} returns only direct interfaces.
      */
     private static boolean matchesConfiguredInterface(TypeDescription target) {
         // Never apply advice to the interface type itself
@@ -151,56 +166,106 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
         }
 
         TypeDescription current = target;
+        Set<String> visitedInterfaces = new HashSet<String>();
         try {
             while (current != null && !current.represents(Object.class)) {
-                for (TypeDescription.Generic iface : current.getInterfaces()) {
-                    String interfaceName = iface.asErasure().getName();
-                    if (ConfigurationManager.getInstance().hasExplicitClassConfig(interfaceName)) {
-                        if (shouldSkipAbstractClassForInterface(target, interfaceName)) {
-                            return false;
-                        }
-                        if (Logger.isDebugEnabled()) {
-                            Logger.debug("typeMatcher hierarchy match: " + target.getName()
-                                    + " via " + interfaceName);
-                        }
-                        return true;
-                    }
+                Boolean matched = matchConfiguredInterfacesForType(current, target, visitedInterfaces);
+                if (matched != null) {
+                    return matched.booleanValue();
                 }
 
                 TypeDescription.Generic superClassGen = current.getSuperClass();
                 current = (superClassGen != null) ? superClassGen.asErasure() : null;
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             // Ignore resolution errors
         }
         return false;
     }
 
     /**
+     * @return {@code TRUE} on a configured interface match, {@code FALSE} when
+     *         {@code concreteOnly} skips the target, {@code null} when nothing matched
+     */
+    private static Boolean matchConfiguredInterfacesForType(
+            TypeDescription current, TypeDescription target, Set<String> visitedInterfaces) {
+        for (TypeDescription.Generic iface : current.getInterfaces()) {
+            TypeDescription erased = iface.asErasure();
+            String interfaceName = erased.getName();
+            if (!visitedInterfaces.add(interfaceName)) {
+                continue;
+            }
+            if (ConfigurationManager.getInstance().hasExplicitClassConfig(interfaceName)) {
+                if (shouldSkipAbstractClassForInterface(target, interfaceName)) {
+                    return Boolean.FALSE;
+                }
+                if (Logger.isDebugEnabled()) {
+                    Logger.debug("typeMatcher hierarchy match: " + target.getName()
+                            + " via " + interfaceName);
+                }
+                return Boolean.TRUE;
+            }
+            Boolean nested = matchConfiguredInterfacesForType(erased, target, visitedInterfaces);
+            if (nested != null) {
+                return nested;
+            }
+        }
+        return null;
+    }
+
+    /**
      * True if this type (or a superclass) implements an interface with an explicit
-     * method-level instrumentation rule for {@code methodName}.
+     * method-level instrumentation rule for {@code methodName}. Superinterfaces are
+     * walked recursively.
      */
     private static boolean matchesConfiguredInterfaceMethod(TypeDescription declaringType, String methodName) {
         TypeDescription current = declaringType;
+        Set<String> visitedInterfaces = new HashSet<String>();
         try {
             while (current != null && !current.represents(Object.class)) {
-                for (TypeDescription.Generic iface : current.getInterfaces()) {
-                    String interfaceName = iface.asErasure().getName();
-                    if (ConfigurationManager.getInstance().isMethodInstrumented(interfaceName, methodName)) {
-                        if (shouldSkipAbstractMethodForInterface(declaringType, interfaceName, methodName)) {
-                            return false;
-                        }
-                        return true;
-                    }
+                Boolean matched = matchConfiguredInterfaceMethods(
+                        current, declaringType, methodName, visitedInterfaces);
+                if (matched != null) {
+                    return matched.booleanValue();
                 }
 
                 TypeDescription.Generic superClassGen = current.getSuperClass();
                 current = (superClassGen != null) ? superClassGen.asErasure() : null;
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             // Ignore resolution errors
         }
         return false;
+    }
+
+    /**
+     * @return {@code TRUE} on a configured interface-method match, {@code FALSE} when
+     *         {@code concreteOnly} skips the declaring type, {@code null} when nothing matched
+     */
+    private static Boolean matchConfiguredInterfaceMethods(
+            TypeDescription current,
+            TypeDescription declaringType,
+            String methodName,
+            Set<String> visitedInterfaces) {
+        for (TypeDescription.Generic iface : current.getInterfaces()) {
+            TypeDescription erased = iface.asErasure();
+            String interfaceName = erased.getName();
+            if (!visitedInterfaces.add(interfaceName)) {
+                continue;
+            }
+            if (ConfigurationManager.getInstance().getConfigFor(interfaceName, methodName) != null) {
+                if (shouldSkipAbstractMethodForInterface(declaringType, interfaceName, methodName)) {
+                    return Boolean.FALSE;
+                }
+                return Boolean.TRUE;
+            }
+            Boolean nested = matchConfiguredInterfaceMethods(
+                    erased, declaringType, methodName, visitedInterfaces);
+            if (nested != null) {
+                return nested;
+            }
+        }
+        return null;
     }
 
     /**
@@ -218,7 +283,7 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
                 TypeDescription.Generic superClassGen = current.getSuperClass();
                 current = (superClassGen != null) ? superClassGen.asErasure() : null;
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return false;
         }
         return false;
@@ -238,8 +303,11 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
         if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, "*")) {
             return true;
         }
-        return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
-                && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
+        ConfigurationManager.ConfigSnapshot snap = ConfigurationManager.getInstance().getCurrentConfig();
+        Boolean globalConcrete = (snap != null && snap.getConfig() != null)
+                ? snap.getConfig().getConcreteOnly()
+                : null;
+        return Boolean.TRUE.equals(globalConcrete);
     }
 
     private static boolean shouldSkipAbstractMethod(TypeDescription declaringType, String methodName) {
@@ -257,7 +325,10 @@ public class GlobalTypeInstrumentation implements TypeInstrumentation {
         if (ConfigurationManager.getInstance().isConcreteOnly(interfaceName, methodName)) {
             return true;
         }
-        return ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly() != null
-                && ConfigurationManager.getInstance().getCurrentConfig().getConfig().getConcreteOnly();
+        ConfigurationManager.ConfigSnapshot snap = ConfigurationManager.getInstance().getCurrentConfig();
+        Boolean globalConcrete = (snap != null && snap.getConfig() != null)
+                ? snap.getConfig().getConcreteOnly()
+                : null;
+        return Boolean.TRUE.equals(globalConcrete);
     }
 }
