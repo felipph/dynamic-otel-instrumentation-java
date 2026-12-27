@@ -2,20 +2,27 @@ package com.otel.dynamic.util;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Utility class for safe reflection operations.
  *
  * Provides cached method lookup and safe invocation with proper error handling.
- * Used by UniversalAdvice to extract attributes from method arguments without
+ * Used by DynamicAdvice to extract attributes from method arguments without
  * referencing application classes directly (to avoid ClassLoader isolation issues).
  */
 public class ReflectionHelper {
 
-    // Cache for Method objects to avoid repeated lookup overhead
-    private static final ConcurrentHashMap<MethodKey, Method> methodCache = new ConcurrentHashMap<>();
+    // Cache for Method objects to avoid repeated lookup overhead.
+    // Optional.empty() records a miss so absent methods are not looked up again.
+    // Do not introduce extra nested types: the OTel agent injects only
+    // ReflectionHelper and ReflectionHelper$MethodKey as helper classes.
+    private static final ConcurrentHashMap<MethodKey, Optional<Method>> methodCache =
+            new ConcurrentHashMap<MethodKey, Optional<Method>>();
 
     /**
      * Invoke a method on a target object safely.
@@ -37,13 +44,19 @@ public class ReflectionHelper {
             Class<?> targetClass = target.getClass();
             MethodKey key = new MethodKey(targetClass, methodName);
 
-            // Get method from cache or look it up
-            Method method = methodCache.computeIfAbsent(key, k -> findMethod(targetClass, methodName));
+            Optional<Method> cached = methodCache.get(key);
+            if (cached == null) {
+                Optional<Method> lookedUp = Optional.ofNullable(findMethod(targetClass, methodName));
+                Optional<Method> raced = methodCache.putIfAbsent(key, lookedUp);
+                cached = raced != null ? raced : lookedUp;
+            }
 
-            if (method == null) {
+            if (!cached.isPresent()) {
                 Logger.debug("Method not found: " + methodName + " on class: " + targetClass.getName());
                 return Optional.empty();
             }
+
+            Method method = cached.get();
 
             // Invoke the method
             Object result = method.invoke(target);
@@ -60,8 +73,8 @@ public class ReflectionHelper {
         } catch (InvocationTargetException e) {
             Logger.debug("Method threw exception: " + methodName, e.getCause());
             return Optional.empty();
-        } catch (Exception e) {
-            Logger.debug("Unexpected error invoking method: " + methodName, e);
+        } catch (Throwable t) {
+            Logger.debug("Unexpected error invoking method: " + methodName, t);
             return Optional.empty();
         }
     }
@@ -69,21 +82,96 @@ public class ReflectionHelper {
     /**
      * Find a no-arg method by name on the given class.
      *
-     * Searches public methods only, as we're calling simple getters like
-     * getBatchId(), getRootId(), toString(), etc.
+     * Prefers a public declaring class so that {@link Method#invoke} succeeds
+     * under JPMS without {@code setAccessible(true)}. When the concrete class
+     * or the declaring superclass is not public, looks up the same method on a
+     * public interface (including superinterfaces) or on a public superclass.
      *
      * @param clazz the class to search
      * @param methodName the name of the method
      * @return the Method object, or null if not found
      */
     private static Method findMethod(Class<?> clazz, String methodName) {
+        if (clazz == null || methodName == null) {
+            return null;
+        }
+
+        if (Modifier.isPublic(clazz.getModifiers())) {
+            Method direct = getNoArgMethod(clazz, methodName);
+            if (direct != null && Modifier.isPublic(direct.getDeclaringClass().getModifiers())) {
+                return direct;
+            }
+        }
+
+        Set<Class<?>> visited = new HashSet<Class<?>>();
+        Class<?> current = clazz;
+        while (current != null) {
+            Method fromInterface = findMethodOnPublicInterfaces(current, methodName, visited);
+            if (fromInterface != null) {
+                return fromInterface;
+            }
+            current = current.getSuperclass();
+        }
+
+        Class<?> superclass = clazz.getSuperclass();
+        while (superclass != null) {
+            if (Modifier.isPublic(superclass.getModifiers())) {
+                Method inherited = getNoArgMethod(superclass, methodName);
+                if (inherited != null && Modifier.isPublic(inherited.getDeclaringClass().getModifiers())) {
+                    return inherited;
+                }
+            }
+            superclass = superclass.getSuperclass();
+        }
+
+        Logger.debug("No-arg method not found: " + methodName + " on class: " + clazz.getName());
+        return null;
+    }
+
+    private static Method getNoArgMethod(Class<?> clazz, String methodName) {
         try {
             return clazz.getMethod(methodName);
         } catch (NoSuchMethodException e) {
-            // Method not found with no args
-            Logger.debug("No-arg method not found: " + methodName + " on class: " + clazz.getName());
             return null;
         }
+    }
+
+    /**
+     * Walk interfaces of {@code clazz}, including non-public ones, and return
+     * the method from the first public interface (or public superinterface)
+     * that declares it.
+     */
+    private static Method findMethodOnPublicInterfaces(Class<?> clazz, String methodName, Set<Class<?>> visited) {
+        Class<?>[] interfaces = clazz.getInterfaces();
+        for (int i = 0; i < interfaces.length; i++) {
+            Method found = findMethodOnPublicInterface(interfaces[i], methodName, visited);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethodOnPublicInterface(Class<?> iface, String methodName, Set<Class<?>> visited) {
+        if (iface == null || !visited.add(iface)) {
+            return null;
+        }
+
+        if (Modifier.isPublic(iface.getModifiers())) {
+            Method method = getNoArgMethod(iface, methodName);
+            if (method != null) {
+                return method;
+            }
+        }
+
+        Class<?>[] superInterfaces = iface.getInterfaces();
+        for (int i = 0; i < superInterfaces.length; i++) {
+            Method found = findMethodOnPublicInterface(superInterfaces[i], methodName, visited);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 
     /**
@@ -171,19 +259,76 @@ public class ReflectionHelper {
         }
 
         Object current = target;
-        for (String methodName : methodChain.split("\\.")) {
+        int start = 0;
+        int length = methodChain.length();
+
+        while (start <= length) {
+            int dot = methodChain.indexOf('.', start);
+            String methodName;
+            if (dot < 0) {
+                methodName = methodChain.substring(start);
+                start = length + 1;
+            } else {
+                methodName = methodChain.substring(start, dot);
+                start = dot + 1;
+            }
+
+            methodName = methodName.trim();
+            if (methodName.isEmpty()) {
+                Logger.debug("Malformed method chain: " + methodChain);
+                return Optional.empty();
+            }
+
             if (current == null) {
                 Logger.debug("Chain terminated early: null result for method in chain: " + methodChain);
                 return Optional.empty();
             }
-            Optional<Object> result = invokeMethodSafely(current, methodName.trim());
+
+            Optional<Object> result = invokeMethodSafely(current, methodName);
             if (!result.isPresent()) {
-                Logger.debug("Chain invocation failed at method: " + methodName.trim() + " on class: " + current.getClass().getName());
+                Logger.debug("Chain invocation failed at method: " + methodName + " on class: " + current.getClass().getName());
                 return Optional.empty();
             }
             current = result.get();
         }
 
         return Optional.ofNullable(current);
+    }
+
+    /**
+     * Extract a value from {@code target} as a String by invoking a single
+     * method or a dotted method chain.
+     *
+     * @param target the object to inspect
+     * @param methodCall method name, dotted chain, {@code toString}, or empty/null
+     * @return the extracted string, or {@code null} if extraction failed
+     */
+    public static String extractValueAsString(Object target, String methodCall) {
+        if (target == null) {
+            return null;
+        }
+
+        try {
+            if (methodCall == null || methodCall.isEmpty() || "toString".equals(methodCall)) {
+                return target.toString();
+            }
+
+            Optional<Object> result;
+            if (methodCall.indexOf('.') >= 0) {
+                result = invokeMethodChain(target, methodCall);
+            } else {
+                result = invokeMethodSafely(target, methodCall);
+            }
+
+            if (!result.isPresent()) {
+                return null;
+            }
+
+            Object value = result.get();
+            return value != null ? value.toString() : null;
+        } catch (Throwable t) {
+            Logger.debug("Failed to extract value as string using methodCall: " + methodCall, t);
+            return null;
+        }
     }
 }
