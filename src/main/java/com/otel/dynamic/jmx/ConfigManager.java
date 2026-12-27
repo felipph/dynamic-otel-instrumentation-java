@@ -318,12 +318,9 @@ public class ConfigManager implements ConfigManagerMBean {
                 boolean registered = registerMBeanWithRetry(
                         MBEAN_REGISTRATION_MAX_RETRIES,
                         MBEAN_REGISTRATION_RETRY_MS,
-                        new Callable<Void>() {
-                            @Override
-                            public Void call() throws Exception {
-                                registerMBean();
-                                return null;
-                            }
+                        () -> {
+                            registerMBean();
+                            return null;
                         });
                 if (!registered) {
                     Logger.error("MBean registration failed after " + MBEAN_REGISTRATION_MAX_RETRIES + " attempts");
@@ -381,12 +378,7 @@ public class ConfigManager implements ConfigManagerMBean {
             return;
         }
         stopWatcher();
-        watcher = new ConfigurationWatcher(path, new Runnable() {
-            @Override
-            public void run() {
-                reloadConfiguration();
-            }
-        }, debounceMs, pollIntervalMs);
+        watcher = new ConfigurationWatcher(path, this::reloadConfiguration, debounceMs, pollIntervalMs);
         watcher.start();
     }
 

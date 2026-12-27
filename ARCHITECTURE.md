@@ -265,10 +265,13 @@ retransform só das classes afetadas
 Acesso recomendado:
 
 ```bash
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
+jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
+  jmxremote.authenticate=false jmxremote.ssl=false
+java -cp dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 reload
 ```
 
-No WildFly / JBoss EAP, **não** ligue `com.sun.management.jmxremote.*` no boot. Abra o management agent depois do start, se `jcmd JMX.invoke` não bastar.
+No WildFly / JBoss EAP, **não** ligue `com.sun.management.jmxremote.*` no boot. Abra o management agent depois do start e invoque `JmxReloadCli`.
 
 O watcher de arquivo só inicia com `-Dotel.dynamic.watch.enabled=true` ou `OTEL_DYNAMIC_WATCH_ENABLED=true`.
 

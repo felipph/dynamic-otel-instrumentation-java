@@ -1,6 +1,7 @@
 package com.otel.dynamic.extension;
 
 import com.otel.dynamic.agent.DynamicInstrumentationConfig;
+import com.otel.external.ExternalPackageTarget;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
@@ -49,6 +50,7 @@ public class DynamicAdviceIntegrationTest {
         instrument(AdviceBoomTarget.class, "boom");
         instrument(FooServiceImpl.class, "execute");
         instrument(FooServiceImpl$$SpringCGLIB$$0.class, "execute");
+        instrument(ExternalPackageTarget.class, "ping");
     }
 
     @Before
@@ -185,6 +187,17 @@ public class DynamicAdviceIntegrationTest {
         SpanData finished = singleFinishedSpan();
         assertEquals("c2.scope", finished.getName());
         assertTrue(finished.hasEnded());
+    }
+
+    @Test
+    public void createsSpanForTargetInExternalPackage() {
+        ExternalPackageTarget target = new ExternalPackageTarget();
+        assertEquals("pong", target.ping());
+
+        SpanData span = singleFinishedSpan();
+        assertEquals("ExternalPackageTarget.ping", span.getName());
+        assertEquals("com.otel.external.ExternalPackageTarget", stringAttr(span, "code.namespace"));
+        assertEquals("1.2.0", span.getInstrumentationScopeInfo().getVersion());
     }
 
     @Test

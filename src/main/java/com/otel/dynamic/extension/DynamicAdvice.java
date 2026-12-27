@@ -42,7 +42,7 @@ public class DynamicAdvice {
     private static volatile io.opentelemetry.api.OpenTelemetry cachedOtel;
     private static volatile Tracer cachedTracer;
 
-    static Tracer getTracer() {
+    public static Tracer getTracer() {
         io.opentelemetry.api.OpenTelemetry current = GlobalOpenTelemetry.get();
         Tracer t = cachedTracer;
         if (t == null || current != cachedOtel) {

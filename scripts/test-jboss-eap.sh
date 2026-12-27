@@ -40,7 +40,6 @@ WORK_DIR="${WORK_DIR:-$(mktemp -d /tmp/otel-jboss-e2e.XXXXXX)}"
 LOG_FILE="$WORK_DIR/wildfly-stdout.log"
 CONFIG_PATH="$WORK_DIR/instrumentation.json"
 CONF_COPY="${STANDALONE_CONF:-$WORK_DIR/standalone.conf}"
-JMX_CLIENT_DIR="$WORK_DIR/jmx-client"
 WILDFLY_PID=""
 STARTED_BY_US=0
 
@@ -85,15 +84,12 @@ resolve_java() {
     if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
         JAVA_BIN="$JAVA_HOME/bin/java"
         JCMD_BIN="$JAVA_HOME/bin/jcmd"
-        JAVAC_BIN="$JAVA_HOME/bin/javac"
     else
         JAVA_BIN="$(command -v java)"
         JCMD_BIN="$(command -v jcmd || true)"
-        JAVAC_BIN="$(command -v javac || true)"
     fi
     [ -n "$JAVA_BIN" ] || fail "java não encontrado"
     [ -n "$JCMD_BIN" ] && [ -x "$JCMD_BIN" ] || fail "jcmd não encontrado (use um JDK, não só o JRE)"
-    [ -n "$JAVAC_BIN" ] && [ -x "$JAVAC_BIN" ] || fail "javac não encontrado"
 }
 
 download_wildfly() {
@@ -284,47 +280,13 @@ find_wildfly_java_pid() {
     echo "$pid"
 }
 
-write_jmx_client() {
-    mkdir -p "$JMX_CLIENT_DIR"
-    cat > "$JMX_CLIENT_DIR/JmxReloadClient.java" << 'EOF'
-import javax.management.MBeanServerConnection;
-import javax.management.ObjectName;
-import javax.management.remote.JMXConnector;
-import javax.management.remote.JMXConnectorFactory;
-import javax.management.remote.JMXServiceURL;
-
-public class JmxReloadClient {
-    public static void main(String[] args) throws Exception {
-        String url = args.length > 0 ? args[0]
-                : "service:jmx:rmi:///jndi/rmi://127.0.0.1:29999/jmxrmi";
-        try (JMXConnector c = JMXConnectorFactory.connect(new JMXServiceURL(url))) {
-            MBeanServerConnection mbsc = c.getMBeanServerConnection();
-            ObjectName name = new ObjectName("com.otel.dynamic:type=ConfigManager");
-            if (!mbsc.isRegistered(name)) {
-                System.err.println("MBean not registered: " + name);
-                System.exit(2);
-            }
-            Object result = mbsc.invoke(name, "reloadConfiguration", new Object[0], new String[0]);
-            System.out.println("reloadConfiguration=" + result);
-        }
-    }
-}
-EOF
-    "$JAVAC_BIN" -d "$JMX_CLIENT_DIR" "$JMX_CLIENT_DIR/JmxReloadClient.java"
-}
-
 wait_for_mbean() {
-    local pid="$1"
     local i
     log "Aguardando registro do MBean ConfigManager (~30s)..."
     for i in $(seq 1 40); do
         if grep -q "ConfigManager MBean registered" "$LOG_FILE" 2>/dev/null \
             || grep -q "ConfigManager MBean registered" "$WILDFLY_HOME/standalone/log/server.log" 2>/dev/null; then
             log "MBean registrado"
-            return 0
-        fi
-        if "$JCMD_BIN" "$pid" JMX.invoke com.otel.dynamic:type=ConfigManager getInstrumentationCount >/dev/null 2>&1; then
-            log "MBean acessível via jcmd"
             return 0
         fi
         sleep 3
@@ -334,24 +296,19 @@ wait_for_mbean() {
 
 reload_configuration() {
     local pid="$1"
-    if "$JCMD_BIN" "$pid" JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration; then
-        return 0
-    fi
-    warn "jcmd JMX.invoke indisponível; abrindo ManagementAgent após o boot"
     "$JCMD_BIN" "$pid" ManagementAgent.start \
         "jmxremote.port=${JMX_PORT}" \
         "jmxremote.rmi.port=${JMX_PORT}" \
         jmxremote.authenticate=false \
-        jmxremote.ssl=false
-    write_jmx_client
-    "$JAVA_BIN" -cp "$JMX_CLIENT_DIR" JmxReloadClient \
-        "service:jmx:rmi:///jndi/rmi://127.0.0.1:${JMX_PORT}/jmxrmi"
+        jmxremote.ssl=false || true
+    "$JAVA_BIN" -cp "$AGENT_JAR" com.otel.dynamic.jmx.JmxReloadCli \
+        "127.0.0.1:${JMX_PORT}" reload
 }
 
 test_hot_reload() {
     local pid
     pid="$(find_wildfly_java_pid)"
-    wait_for_mbean "$pid"
+    wait_for_mbean
 
     log "Incluindo atributo app.customer.reload_phone na config de runtime..."
     python3 - "$CONFIG_PATH" << 'PY'

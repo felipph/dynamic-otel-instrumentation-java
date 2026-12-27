@@ -107,23 +107,18 @@ curl -X POST http://localhost:8080/sample-spring-webmvc/api/orders \
 
 O MBean `com.otel.dynamic:type=ConfigManager` registra cerca de 30 segundos após o start.
 
+O OpenJDK `jcmd` **não** possui o comando `JMX.invoke`. Abra o agente JMX **depois** do boot e chame `JmxReloadCli`:
+
 ```bash
-# Docker
-docker exec otel-jboss jcmd 1 JMX.invoke \
-  com.otel.dynamic:type=ConfigManager reloadConfiguration
-
-# JVM local
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
-
-# Script
+# Script (Docker ou JVM local)
 ./scripts/reload.sh
-```
+./scripts/reload.sh -p <pid>
 
-Se `jcmd JMX.invoke` não estiver disponível, abra o agente JMX **depois** do boot:
-
-```bash
+# JVM local, passo a passo
 jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
   jmxremote.authenticate=false jmxremote.ssl=false
+java -cp target/dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 reload
 ```
 
 Opcional: `-Dotel.dynamic.watch.enabled=true` recarrega quando o arquivo JSON muda.

@@ -147,7 +147,7 @@ To reload automatically when the JSON file changes, opt in to the file watcher:
 export OTEL_DYNAMIC_WATCH_ENABLED=true
 ```
 
-Without that flag, reload stays on the JMX MBean (`jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration`).
+Without that flag, reload stays on the JMX MBean. Open the management agent after boot and call `JmxReloadCli` (see [JMX Management](#jmx-management)).
 
 ### 4. View Traces
 
@@ -647,13 +647,13 @@ JAVA_OPTS="$JAVA_OPTS -Dotel.javaagent.extensions=/opt/jboss/agents/dynamic-inst
 JAVA_OPTS="$JAVA_OPTS -Dinstrumentation.config.path=/opt/otel/config/instrumentation.json"
 ```
 
-Do **not** pass `-Dcom.sun.management.jmxremote.*` at WildFly/JBoss EAP start. The JDK JMX agent initializes JUL before `org.jboss.logmanager.LogManager` is on the boot classpath and the server aborts with `WFLYSRV0056`. After boot, reload with:
+Do **not** pass `-Dcom.sun.management.jmxremote.*` at WildFly/JBoss EAP start. The JDK JMX agent initializes JUL before `org.jboss.logmanager.LogManager` is on the boot classpath and the server aborts with `WFLYSRV0056`. After boot, open JMX and reload with:
 
 ```bash
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
-# or open JMX only after LogManager is up:
 jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
   jmxremote.authenticate=false jmxremote.ssl=false
+java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 reload
 ```
 
 Spring Boot 3.x WAR deployments need `WEB-INF/jboss-deployment-structure.xml` to isolate Logback from the server SLF4J/JBoss LogManager binding. This repository ships that descriptor for `sample-spring-webmvc`. Build the WAR with:
@@ -757,7 +757,7 @@ The extension registers a JMX MBean at `com.otel.dynamic:type=ConfigManager`.
 
 ### Hot Reload via JMX
 
-Reload with `jcmd` after the MBean registers (~30s). On WildFly/JBoss EAP do not enable `com.sun.management.jmxremote.*` at JVM start.
+Reload after the MBean registers (~30s). OpenJDK `jcmd` has no `JMX.invoke` command. Start the management agent after boot, then invoke `com.otel.dynamic.jmx.JmxReloadCli`. On WildFly/JBoss EAP do not enable `com.sun.management.jmxremote.*` at JVM start.
 
 When you call `reloadConfiguration()`, the extension:
 
@@ -798,11 +798,20 @@ This optimization makes hot reload practical even in applications with thousands
 ### Access via Command Line
 
 ```bash
-# Using jcmd (recommended)
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
+# Open JMX after boot (safe to ignore "already started")
+jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
+  jmxremote.authenticate=false jmxremote.ssl=false
+
+# Reload configuration
+java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 reload
 
 # Enable debug logging
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
+java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 debug-on
+
+# Or use the helper script
+./scripts/reload.sh -p <pid>
 ```
 
 ---

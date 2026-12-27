@@ -516,8 +516,10 @@ sample-projects/
 After modifying `instrumentation.json`, reload without restart:
 
 ```bash
-# Using jcmd
-jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
+jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
+  jmxremote.authenticate=false jmxremote.ssl=false
+java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
+  com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 reload
 
 # Or via JConsole
 # Connect to the JVM → MBeans → com.otel.dynamic → ConfigManager → reloadConfiguration()
@@ -601,7 +603,8 @@ jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
 
 4. Enable debug logging:
    ```bash
-   jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
+   java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
+     com.otel.dynamic.jmx.JmxReloadCli 127.0.0.1:29999 debug-on
    ```
 
 ### Test Script Fails
