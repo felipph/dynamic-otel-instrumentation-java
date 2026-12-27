@@ -66,6 +66,40 @@ public class MethodConfig {
         this.returnValueAttributes = returnValueAttributes != null ? returnValueAttributes : new ArrayList<>();
     }
 
+    /**
+     * Copy constructor. Deep-copies attribute lists so the original instance stays mutable.
+     */
+    public MethodConfig(MethodConfig other) {
+        this.attributes = new ArrayList<AttributeDefinition>();
+        this.returnValueAttributes = new ArrayList<ReturnValueAttribute>();
+        if (other == null) {
+            return;
+        }
+        this.className = other.className;
+        this.methodName = other.methodName;
+        this.concreteOnly = other.concreteOnly;
+        if (other.attributes != null) {
+            for (AttributeDefinition attribute : other.attributes) {
+                if (attribute == null) {
+                    this.attributes.add(null);
+                } else {
+                    this.attributes.add(new AttributeDefinition(
+                            attribute.getArgIndex(), attribute.getMethodCall(), attribute.getAttributeName()));
+                }
+            }
+        }
+        if (other.returnValueAttributes != null) {
+            for (ReturnValueAttribute attribute : other.returnValueAttributes) {
+                if (attribute == null) {
+                    this.returnValueAttributes.add(null);
+                } else {
+                    this.returnValueAttributes.add(new ReturnValueAttribute(
+                            attribute.getMethodCall(), attribute.getAttributeName()));
+                }
+            }
+        }
+    }
+
     // Getters and Setters
 
     public String getClassName() {

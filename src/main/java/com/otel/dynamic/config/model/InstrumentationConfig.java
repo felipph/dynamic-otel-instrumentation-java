@@ -39,6 +39,28 @@ public class InstrumentationConfig {
         this.packages = new ArrayList<>();
     }
 
+    /**
+     * Copy constructor. Deep-copies nested lists so the original instance stays mutable.
+     */
+    public InstrumentationConfig(InstrumentationConfig other) {
+        this.instrumentations = new ArrayList<MethodConfig>();
+        this.packages = new ArrayList<PackageConfig>();
+        if (other == null) {
+            return;
+        }
+        this.concreteOnly = other.concreteOnly;
+        if (other.instrumentations != null) {
+            for (MethodConfig methodConfig : other.instrumentations) {
+                this.instrumentations.add(methodConfig != null ? new MethodConfig(methodConfig) : null);
+            }
+        }
+        if (other.packages != null) {
+            for (PackageConfig packageConfig : other.packages) {
+                this.packages.add(packageConfig != null ? new PackageConfig(packageConfig) : null);
+            }
+        }
+    }
+
     // Getters and Setters
 
     public List<MethodConfig> getInstrumentations() {
@@ -94,6 +116,8 @@ public class InstrumentationConfig {
     public String toString() {
         return "InstrumentationConfig{" +
                 "instrumentations=" + instrumentations +
+                ", packages=" + packages +
+                ", concreteOnly=" + concreteOnly +
                 '}';
     }
 
@@ -104,11 +128,16 @@ public class InstrumentationConfig {
 
         InstrumentationConfig that = (InstrumentationConfig) o;
 
-        return Objects.equals(instrumentations, that.instrumentations);
+        if (!Objects.equals(instrumentations, that.instrumentations)) return false;
+        if (!Objects.equals(packages, that.packages)) return false;
+        return Objects.equals(concreteOnly, that.concreteOnly);
     }
 
     @Override
     public int hashCode() {
-        return instrumentations != null ? instrumentations.hashCode() : 0;
+        int result = instrumentations != null ? instrumentations.hashCode() : 0;
+        result = 31 * result + (packages != null ? packages.hashCode() : 0);
+        result = 31 * result + (concreteOnly != null ? concreteOnly.hashCode() : 0);
+        return result;
     }
 }

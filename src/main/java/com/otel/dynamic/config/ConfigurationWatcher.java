@@ -3,216 +3,196 @@ package com.otel.dynamic.config;
 import com.otel.dynamic.util.Logger;
 
 import java.io.File;
-import java.io.IOException;
-import java.nio.file.*;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
- * Monitors the instrumentation configuration file for changes using Java NIO WatchService.
+ * Monitors the instrumentation configuration file for changes.
  *
- * Implements debouncing to avoid multiple reload triggers from a single file edit.
- * When changes are detected, notifies all registered listeners.
+ * Uses lightweight polling of {@link File#lastModified()} and {@link File#length()}
+ * so reloads are detected promptly on macOS, where the default {@code WatchService}
+ * can delay events by several seconds. Debouncing avoids multiple reload triggers
+ * from a single file edit.
  *
  * HIST-02: Watchdog & Retransformation - File monitoring component
  */
 public class ConfigurationWatcher implements Runnable {
 
-    private static final long DEBOUNCE_DELAY_MS = 500;
-    private static final long WATCH_SERVICE_POLL_TIMEOUT_MS = 1000;
+    public static final long DEFAULT_DEBOUNCE_MS = 500L;
+    public static final long DEFAULT_POLL_INTERVAL_MS = 1000L;
 
-    private final WatchService watchService;
-    private final Path configDir;
-    private final String configFileName;
-    private final Map<ConfigurationChangeListener, Boolean> listeners;
+    private final String configFilePath;
+    private final Runnable reloadAction;
+    private final long debounceMs;
+    private final long pollIntervalMs;
 
-    private volatile long lastModifiedTime = 0;
     private volatile boolean running = false;
-    private Thread watchThread;
-    private ScheduledExecutorService debounceExecutor;
+    private volatile Thread watchThread;
+
+    private long lastObservedModified = Long.MIN_VALUE;
+    private long lastObservedLength = Long.MIN_VALUE;
+    private long lastChangeDetectedAt = 0L;
+    private boolean pendingReload = false;
 
     /**
-     * Interface for listeners interested in configuration file changes
-     */
-    public interface ConfigurationChangeListener {
-        /**
-         * Called when the configuration file is modified
-         */
-        void onConfigurationChanged();
-    }
-
-    /**
-     * Create a watcher for the configuration file at the given path
+     * Create a watcher that reloads through the given action.
+     * Debounce defaults to 500ms and the poll interval defaults to 1000ms.
      *
      * @param configFilePath full path to the configuration file
-     * @throws IOException if the watch service cannot be initialized
+     * @param reloadAction   callback invoked after a debounced file change
      */
-    public ConfigurationWatcher(String configFilePath) throws IOException {
-        this.watchService = FileSystems.getDefault().newWatchService();
-        this.listeners = new HashMap<>();
-
-        File configFile = new File(configFilePath);
-        this.configDir = configFile.getParentFile().toPath();
-        this.configFileName = configFile.getName();
-
-        // Register the directory for watch events
-        this.configDir.register(watchService,
-                StandardWatchEventKinds.ENTRY_CREATE,
-                StandardWatchEventKinds.ENTRY_MODIFY,
-                StandardWatchEventKinds.ENTRY_DELETE);
-
-        Logger.info("ConfigurationWatcher initialized for: " + configFilePath);
+    public ConfigurationWatcher(String configFilePath, Runnable reloadAction) {
+        this(configFilePath, reloadAction, DEFAULT_DEBOUNCE_MS, DEFAULT_POLL_INTERVAL_MS);
     }
 
     /**
-     * Add a listener to be notified of configuration changes
+     * Create a watcher with a custom debounce delay and the default poll interval.
+     *
+     * @param configFilePath full path to the configuration file
+     * @param reloadAction   callback invoked after a debounced file change
+     * @param debounceMs     quiet period after the last detected change before reloading
      */
-    public void addListener(ConfigurationChangeListener listener) {
-        if (listener != null) {
-            listeners.put(listener, true);
-        }
+    public ConfigurationWatcher(String configFilePath, Runnable reloadAction, long debounceMs) {
+        this(configFilePath, reloadAction, debounceMs, DEFAULT_POLL_INTERVAL_MS);
     }
 
     /**
-     * Remove a listener
+     * Create a watcher with custom debounce and poll intervals.
+     * Tests can pass a short {@code pollIntervalMs} (for example 100ms) so callbacks
+     * fire well under two seconds.
+     *
+     * @param configFilePath full path to the configuration file
+     * @param reloadAction   callback invoked after a debounced file change
+     * @param debounceMs     quiet period after the last detected change before reloading
+     * @param pollIntervalMs how often the file metadata is inspected
      */
-    public void removeListener(ConfigurationChangeListener listener) {
-        listeners.remove(listener);
+    public ConfigurationWatcher(String configFilePath, Runnable reloadAction, long debounceMs, long pollIntervalMs) {
+        this.configFilePath = configFilePath;
+        this.reloadAction = reloadAction;
+        this.debounceMs = debounceMs > 0 ? debounceMs : DEFAULT_DEBOUNCE_MS;
+        this.pollIntervalMs = pollIntervalMs > 0 ? pollIntervalMs : DEFAULT_POLL_INTERVAL_MS;
+        Logger.info("ConfigurationWatcher initialized for: " + configFilePath
+                + " (debounceMs=" + this.debounceMs + ", pollIntervalMs=" + this.pollIntervalMs + ")");
     }
 
     /**
      * Start watching for configuration file changes
      */
-    public void start() {
+    public synchronized void start() {
         if (running) {
             Logger.warn("ConfigurationWatcher is already running");
             return;
         }
 
+        snapshotFileState();
+        pendingReload = false;
         running = true;
-        debounceExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "ConfigWatcher-Debounce");
-            t.setDaemon(true);
-            return t;
-        });
 
-        watchThread = new Thread(this, "ConfigWatcher");
-        watchThread.setDaemon(true);
-        watchThread.start();
+        Thread thread = new Thread(this, "ConfigWatcher");
+        thread.setDaemon(true);
+        watchThread = thread;
+        thread.start();
 
         Logger.info("ConfigurationWatcher started");
     }
 
     /**
-     * Stop watching for configuration file changes
+     * Stop watching for configuration file changes. Safe to call from any thread.
      */
-    public void stop() {
+    public synchronized void stop() {
         running = false;
 
-        // Close the watch service to interrupt the watch thread
-        try {
-            if (watchService != null) {
-                watchService.close();
+        Thread thread = watchThread;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(Math.max(2000L, pollIntervalMs + debounceMs + 500L));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
-        } catch (IOException e) {
-            Logger.debug("Error closing watch service", e);
+            watchThread = null;
         }
 
-        // Shutdown the debounce executor
-        if (debounceExecutor != null) {
-            debounceExecutor.shutdownNow();
-            debounceExecutor = null;
-        }
-
+        pendingReload = false;
         Logger.info("ConfigurationWatcher stopped");
     }
 
     @Override
     public void run() {
-        Logger.info("ConfigurationWatcher thread started, monitoring: " + configFileName);
+        Logger.info("ConfigurationWatcher thread started, monitoring: " + configFilePath);
 
         try {
-            WatchKey key;
-            while ((key = watchService.poll(WATCH_SERVICE_POLL_TIMEOUT_MS, TimeUnit.MILLISECONDS)) != null && running) {
-                for (WatchEvent<?> event : key.pollEvents()) {
-                    handleWatchEvent(event);
+            while (running) {
+                try {
+                    pollOnce();
+                } catch (Exception e) {
+                    Logger.error("Unexpected error while polling configuration file", e);
                 }
-                key.reset();
+
+                try {
+                    Thread.sleep(pollIntervalMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
-        } catch (ClosedWatchServiceException e) {
-            Logger.info("WatchService closed, stopping watcher");
-        } catch (InterruptedException e) {
-            Logger.info("ConfigurationWatcher interrupted");
-            Thread.currentThread().interrupt();
-        } catch (Exception e) {
-            Logger.error("Unexpected error in ConfigurationWatcher", e);
         } finally {
             Logger.info("ConfigurationWatcher thread exiting");
         }
     }
 
-    /**
-     * Handle a watch service event
-     */
-    private void handleWatchEvent(WatchEvent<?> event) {
-        WatchEvent.Kind<?> kind = event.kind();
+    private void snapshotFileState() {
+        File file = new File(configFilePath);
+        if (file.exists() && file.isFile()) {
+            lastObservedModified = file.lastModified();
+            lastObservedLength = file.length();
+        } else {
+            lastObservedModified = -1L;
+            lastObservedLength = -1L;
+        }
+    }
 
-        if (kind == StandardWatchEventKinds.OVERFLOW) {
-            Logger.warn("WatchService overflow event detected");
+    private void pollOnce() {
+        if (!running) {
             return;
         }
 
-        @SuppressWarnings("unchecked")
-        WatchEvent<Path> ev = (WatchEvent<Path>) event;
-        Path filename = ev.context();
+        File file = new File(configFilePath);
+        long modified;
+        long length;
+        if (file.exists() && file.isFile()) {
+            modified = file.lastModified();
+            length = file.length();
+        } else {
+            modified = -1L;
+            length = -1L;
+        }
 
-        // Only process events for our configuration file
-        if (filename.toString().equals(configFileName)) {
-            Logger.debug("File event detected: " + kind + " for " + filename);
+        if (modified != lastObservedModified || length != lastObservedLength) {
+            lastObservedModified = modified;
+            lastObservedLength = length;
+            lastChangeDetectedAt = System.currentTimeMillis();
+            pendingReload = true;
+            Logger.debug("Configuration file metadata changed: " + configFilePath);
+        }
 
-            if (kind == StandardWatchEventKinds.ENTRY_CREATE ||
-                kind == StandardWatchEventKinds.ENTRY_MODIFY) {
-                handleFileChange();
-            } else if (kind == StandardWatchEventKinds.ENTRY_DELETE) {
-                Logger.warn("Configuration file deleted: " + filename);
+        if (pendingReload && running
+                && (System.currentTimeMillis() - lastChangeDetectedAt) >= debounceMs) {
+            pendingReload = false;
+            if (!running) {
+                return;
             }
+            Logger.info("Configuration file changed, triggering reload");
+            notifyReload();
         }
     }
 
-    /**
-     * Handle a configuration file change with debouncing
-     */
-    private void handleFileChange() {
-        long now = System.currentTimeMillis();
-        lastModifiedTime = now;
-
-        Logger.debug("Scheduling configuration reload after debounce delay");
-
-        // Schedule the reload with debouncing
-        debounceExecutor.schedule(() -> {
-            // Only reload if no new changes occurred during the debounce period
-            if (lastModifiedTime == now) {
-                Logger.info("Configuration file changed, triggering reload");
-                notifyListeners();
-            } else {
-                Logger.debug("Debounce: Additional changes detected, skipping this reload");
-            }
-        }, DEBOUNCE_DELAY_MS, TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Notify all registered listeners of the configuration change
-     */
-    private void notifyListeners() {
-        for (ConfigurationChangeListener listener : listeners.keySet()) {
-            try {
-                listener.onConfigurationChanged();
-            } catch (Exception e) {
-                Logger.error("Error notifying configuration change listener", e);
-            }
+    private void notifyReload() {
+        if (!running || reloadAction == null) {
+            return;
+        }
+        try {
+            reloadAction.run();
+        } catch (Exception e) {
+            Logger.error("Error notifying configuration reload action", e);
         }
     }
 

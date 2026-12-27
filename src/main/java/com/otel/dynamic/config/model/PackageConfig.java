@@ -25,6 +25,9 @@ public class PackageConfig {
     @JsonProperty("annotations")
     private List<String> annotations;
 
+    @JsonProperty("publicOnly")
+    private Boolean publicOnly;
+
     /**
      * Default constructor for JSON deserialization
      */
@@ -39,6 +42,22 @@ public class PackageConfig {
         this.packageName = packageName;
         this.recursive = recursive;
         this.annotations = annotations != null ? annotations : new ArrayList<>();
+    }
+
+    /**
+     * Copy constructor. Copies the annotations list so the original remains independently mutable.
+     */
+    public PackageConfig(PackageConfig other) {
+        if (other == null) {
+            this.annotations = new ArrayList<>();
+            return;
+        }
+        this.packageName = other.packageName;
+        this.recursive = other.recursive;
+        this.publicOnly = other.publicOnly;
+        this.annotations = other.annotations != null
+                ? new ArrayList<String>(other.annotations)
+                : new ArrayList<String>();
     }
 
     public String getPackageName() {
@@ -65,12 +84,29 @@ public class PackageConfig {
         this.annotations = annotations != null ? annotations : new ArrayList<>();
     }
 
+    public Boolean getPublicOnly() {
+        return publicOnly;
+    }
+
+    public void setPublicOnly(Boolean publicOnly) {
+        this.publicOnly = publicOnly;
+    }
+
+    /**
+     * Whether only public methods should be instrumented in package mode.
+     * Defaults to {@code true} when the JSON property is omitted or null.
+     */
+    public boolean isPublicOnly() {
+        return publicOnly == null || publicOnly;
+    }
+
     @Override
     public String toString() {
         return "PackageConfig{" +
                 "packageName='" + packageName + '\'' +
                 ", recursive=" + recursive +
                 ", annotations=" + annotations +
+                ", publicOnly=" + publicOnly +
                 '}';
     }
 
@@ -82,13 +118,36 @@ public class PackageConfig {
         PackageConfig that = (PackageConfig) o;
 
         if (recursive != that.recursive) return false;
-        return Objects.equals(packageName, that.packageName);
+        if (isPublicOnly() != that.isPublicOnly()) return false;
+        if (!Objects.equals(packageName, that.packageName)) return false;
+        return annotationsEqual(annotations, that.annotations);
     }
 
     @Override
     public int hashCode() {
         int result = packageName != null ? packageName.hashCode() : 0;
         result = 31 * result + (recursive ? 1 : 0);
+        result = 31 * result + annotationsHashCode(annotations);
+        result = 31 * result + (isPublicOnly() ? 1 : 0);
         return result;
+    }
+
+    /**
+     * Treats {@code null} and an empty list as equivalent.
+     */
+    static boolean annotationsEqual(List<String> left, List<String> right) {
+        boolean leftEmpty = left == null || left.isEmpty();
+        boolean rightEmpty = right == null || right.isEmpty();
+        if (leftEmpty && rightEmpty) {
+            return true;
+        }
+        if (leftEmpty || rightEmpty) {
+            return false;
+        }
+        return left.equals(right);
+    }
+
+    static int annotationsHashCode(List<String> annotations) {
+        return (annotations == null || annotations.isEmpty()) ? 0 : annotations.hashCode();
     }
 }
