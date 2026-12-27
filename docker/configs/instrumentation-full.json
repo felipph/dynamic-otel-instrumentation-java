@@ -1,203 +1,85 @@
 {
-   "packages": [
+  "packages": [
     {
-      "packageName": "com.sample.app",
+      "packageName": "com.otel.sample.webmvc",
       "recursive": true,
+      "publicOnly": true,
       "annotations": [
         "org.springframework.stereotype.Service",
-        "org.springframework.stereotype.Controller",
-        "org.springframework.web.bind.annotation.RestController",
         "org.springframework.stereotype.Repository",
-        "org.springframework.stereotype.Component"
+        "org.springframework.web.bind.annotation.RestController",
+        "org.springframework.stereotype.Controller"
       ]
     }
   ],
   "instrumentations": [
     {
-      "className": "com.sample.app.web.controller.ProductController",
-      "methodName": "getProduct",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.product_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.web.controller.OrderController",
-      "methodName": "createOrder",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.customer_id" },
-        { "argIndex": 0, "methodCall": "getPaymentMethod", "attributeName": "app.payment_method" }
-      ]
-    },
-    {
-      "className": "com.sample.app.web.controller.OrderController",
-      "methodName": "getOrder",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.order_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.web.controller.OrderController",
-      "methodName": "processOrder",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.order_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.IOrderService",
-      "methodName": "createOrder",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.service.customer_id" },
-        { "argIndex": 0, "methodCall": "getPaymentMethod", "attributeName": "app.service.payment_method" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.IOrderService",
-      "methodName": "processOrder",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.order_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.IOrderService",
-      "methodName": "getOrderById",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.order_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.processor.PaymentProcessor",
-      "methodName": "processPayment",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.payment.order_id" },
-        { "argIndex": 0, "methodCall": "getOrderNumber", "attributeName": "app.payment.order_number" },
-        { "argIndex": 0, "methodCall": "getTotalAmount", "attributeName": "app.payment.amount" },
-        { "argIndex": 0, "methodCall": "getPaymentMethod", "attributeName": "app.payment.method" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.processor.PaymentProcessor",
-      "methodName": "validatePaymentMethod",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.payment.method_to_validate" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.processor.ShippingCalculator",
-      "methodName": "calculateShipping",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.shipping.order_id" },
-        { "argIndex": 0, "methodCall": "getShippingAddress", "attributeName": "app.shipping.address" },
-        { "argIndex": 0, "methodCall": "getSubtotal", "attributeName": "app.shipping.subtotal" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.processor.TaxCalculator",
-      "methodName": "calculateTax",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.tax.order_id" },
-        { "argIndex": 0, "methodCall": "getSubtotal", "attributeName": "app.tax.subtotal" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.repository.OrderRepository",
-      "methodName": "findById",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.repository.order_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.repository.OrderRepository",
-      "methodName": "save",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.repository.order_id" },
-        { "argIndex": 0, "methodCall": "getOrderNumber", "attributeName": "app.repository.order_number" },
-        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.repository.customer_id" },
-        { "argIndex": 0, "methodCall": "getTotalAmount", "attributeName": "app.repository.total_amount" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.repository.CustomerRepository",
-      "methodName": "findById",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.repository.customer_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.repository.CustomerRepository",
-      "methodName": "save",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.repository.customer_id" },
-        { "argIndex": 0, "methodCall": "getEmail", "attributeName": "app.repository.customer_email" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.validator.OrderValidator",
-      "methodName": "validateOrder",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.validator.order_id" },
-        { "argIndex": 0, "methodCall": "getOrderNumber", "attributeName": "app.validator.order_number" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.ICustumerService",
-      "methodName": "getCustomer",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.customer_id" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.ICustumerService",
-      "methodName": "getCustomerByEmail",
-      "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.customer_email" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.service.ICustumerService",
+      "className": "com.otel.sample.webmvc.controller.CustomerController",
       "methodName": "createCustomer",
       "attributes": [
-        { "argIndex": 0, "methodCall": "getEmail", "attributeName": "app.service.customer_email" },
-        { "argIndex": 0, "methodCall": "getFirstName", "attributeName": "app.service.customer_first_name" },
-        { "argIndex": 0, "methodCall": "getLastName", "attributeName": "app.service.customer_last_name" }
+        { "argIndex": 0, "methodCall": "getEmail", "attributeName": "app.customer.email" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.ICustumerService",
-      "methodName": "updateCustomer",
+      "className": "com.otel.sample.webmvc.controller.OrderController",
+      "methodName": "createOrder",
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.customer_id" },
-        { "argIndex": 1, "methodCall": "getEmail", "attributeName": "app.service.customer_email" },
-        { "argIndex": 1, "methodCall": "getFirstName", "attributeName": "app.service.customer_first_name" },
-        { "argIndex": 1, "methodCall": "getLastName", "attributeName": "app.service.customer_last_name" }
+        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.order.customer_id" },
+        { "argIndex": 0, "methodCall": "getItems.size", "attributeName": "app.order.item_count" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.ICustumerService",
-      "methodName": "deleteCustomer",
+      "className": "com.otel.sample.webmvc.controller.OrderController",
+      "methodName": "getOrder",
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.customer_id" }
+        { "argIndex": 0, "attributeName": "app.order.requested_id" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.IInventoryService",
-      "methodName": "getProduct",
+      "className": "com.otel.sample.webmvc.service.CustomerService",
+      "methodName": "createCustomer",
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.product_id" }
+        { "argIndex": 0, "methodCall": "getEmail", "attributeName": "app.customer.email" },
+        { "argIndex": 0, "methodCall": "getFirstName", "attributeName": "app.customer.first_name" },
+        { "argIndex": 0, "methodCall": "getLastName", "attributeName": "app.customer.last_name" }
+      ],
+      "returnValueAttributes": [
+        { "methodCall": "getId", "attributeName": "app.customer.created_id" },
+        { "methodCall": "getEmail", "attributeName": "app.customer.created_email" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.IInventoryService",
-      "methodName": "checkAvailability",
+      "className": "com.otel.sample.webmvc.service.OrderService",
+      "methodName": "createOrder",
       "attributes": [
-        { "argIndex": 0, "methodCall": "size", "attributeName": "app.inventory.item_count" }
+        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.order.customer_id" },
+        { "argIndex": 0, "methodCall": "getItems.size", "attributeName": "app.order.item_count" }
+      ],
+      "returnValueAttributes": [
+        { "methodCall": "getId", "attributeName": "app.order.created_id" },
+        { "methodCall": "getOrderNumber", "attributeName": "app.order.order_number" },
+        { "methodCall": "getStatus.name", "attributeName": "app.order.status" },
+        { "methodCall": "getTotalAmount", "attributeName": "app.order.total" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.IInventoryService",
-      "methodName": "reserveItems",
+      "className": "com.otel.sample.webmvc.service.ProductService",
+      "methodName": "createProduct",
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.inventory.order_id" },
-        { "argIndex": 1, "methodCall": "size", "attributeName": "app.inventory.items_to_reserve" }
+        { "argIndex": 0, "methodCall": "getSku", "attributeName": "app.product.sku" },
+        { "argIndex": 0, "methodCall": "getName", "attributeName": "app.product.name" }
+      ],
+      "returnValueAttributes": [
+        { "methodCall": "getId", "attributeName": "app.product.created_id" }
+      ]
+    },
+    {
+      "className": "com.otel.sample.webmvc.service.PaymentService",
+      "methodName": "processPaymentAsync",
+      "attributes": [
+        { "argIndex": 0, "attributeName": "app.payment.order_id" },
+        { "argIndex": 1, "attributeName": "app.payment.amount" },
+        { "argIndex": 2, "attributeName": "app.payment.method" }
       ]
     }
   ]

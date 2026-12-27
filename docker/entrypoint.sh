@@ -1,9 +1,11 @@
 #!/bin/bash
-# Entrypoint script for WildFly with OTel Agent
-# This script sets up JAVA_OPTS before WildFly's standalone.sh runs
+# Entrypoint for WildFly with the OTel Java Agent and the dynamic extension.
+# Appends agent flags; never replaces the original standalone.conf.
 
-# Add javaagent to JAVA_OPTS (before WildFly adds its own settings)
-export JAVA_OPTS="-javaagent:/opt/jboss/agents/dynamic-instrumentation-agent.jar $JAVA_OPTS"
+export JAVA_OPTS="${JAVA_OPTS} -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
+export JAVA_OPTS="${JAVA_OPTS} -javaagent:/opt/jboss/agents/opentelemetry-javaagent.jar"
+export JAVA_OPTS="${JAVA_OPTS} -javaagent:/opt/jboss/agents/dynamic-instrumentation-agent.jar"
+export JAVA_OPTS="${JAVA_OPTS} -Dotel.javaagent.extensions=/opt/jboss/agents/dynamic-instrumentation-agent.jar"
+export JAVA_OPTS="${JAVA_OPTS} -Dinstrumentation.config.path=${INSTRUMENTATION_CONFIG_PATH:-/opt/otel/config/instrumentation.json}"
 
-# Execute WildFly standalone
 exec /opt/jboss/wildfly/bin/standalone.sh -b 0.0.0.0 -bmanagement 0.0.0.0 "$@"

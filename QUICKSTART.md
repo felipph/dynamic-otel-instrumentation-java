@@ -1,32 +1,62 @@
 # Guia Rápido - Dynamic OpenTelemetry Instrumentation Agent
 
+Caminhos relativos à raiz deste repositório.
+
 ## Início Rápido - Stack Completa
 
-### 1. Build do Agente
+### 1. Build do agente
 ```bash
-cd /home/felipph/DEV/java-otel-instrumentation
 ./scripts/build.sh
 ```
 
-### 2. Build da Sample App
+O script imprime o JAR sombreado real, por exemplo `target/dynamic-instrumentation-agent-1.2.0.jar`.
+
+### 2. Build do sample WAR
 ```bash
-cd /home/felipph/DEV/sample-spring-mvc-app
-./scripts/build.sh
+mvn -f sample-projects/sample-spring-webmvc/pom.xml clean package -Pjboss -DskipTests
 ```
 
-### 3. Iniciar Stack Completa
+Gera `sample-projects/sample-spring-webmvc/target/sample-spring-webmvc.war` (H2 em memória).
+
+### 3. Iniciar a stack
 ```bash
-cd /home/felipph/DEV/java-otel-instrumentation
 ./scripts/start-stack.sh
 ```
 
+O script baixa o OTel Java Agent 2.25.0 para `sample-projects/.otel-agent/` se ainda não existir e sobe Jaeger + WildFly com `docker compose` v2.
+
 ### 4. Testar
 ```bash
-curl http://localhost:8080/sample/api/products
+curl http://localhost:8080/sample-spring-webmvc/api/products
+./scripts/test-instrumentation.sh
 ```
 
-### 5. Ver Traces
-Abra http://localhost:16686 (Jaeger UI)
+### 5. Ver traces
+Abra http://localhost:16686 (Jaeger UI) e busque o serviço `sample-spring-webmvc`.
+
+---
+
+## WildFly / JBoss EAP local (sem Docker)
+
+```bash
+./scripts/test-jboss-eap.sh
+```
+
+O script usa `WILDFLY_HOME` (default `/tmp/wildfly-env/wildfly`), baixa WildFly 35.0.1.Final se necessário, **anexa** as flags dos agents a uma cópia do `standalone.conf` original, faz deploy de `sample-spring-webmvc.war`, executa `sample-projects/sample-spring-webmvc/scripts/test.sh` duas vezes, confere os spans OTLP, testa hot reload JMX após o boot e encerra o servidor.
+
+Não passe `-Dcom.sun.management.jmxremote.*` no start: isso quebra `org.jboss.logmanager.LogManager` (`WFLYSRV0056`).
+
+Receita manual de append:
+
+```bash
+cat docker/configs/standalone.conf >> "$WILDFLY_HOME/bin/standalone.conf"
+# ajuste os caminhos dos JARs no arquivo anexado
+export OTEL_METRICS_EXPORTER=none
+export OTEL_LOGS_EXPORTER=none
+$WILDFLY_HOME/bin/standalone.sh
+```
+
+O WAR precisa de `WEB-INF/jboss-deployment-structure.xml` para isolar Logback do SLF4J do servidor.
 
 ---
 
@@ -34,15 +64,15 @@ Abra http://localhost:16686 (Jaeger UI)
 
 | Serviço | URL |
 |---------|-----|
-| **Aplicação** | http://localhost:8080/sample |
-| API Produtos | http://localhost:8080/sample/api/products |
-| API Clientes | http://localhost:8080/sample/api/customers |
-| API Pedidos | http://localhost:8080/sample/api/orders |
+| **Aplicação** | http://localhost:8080/sample-spring-webmvc |
+| API Produtos | http://localhost:8080/sample-spring-webmvc/api/products |
+| API Clientes | http://localhost:8080/sample-spring-webmvc/api/customers |
+| API Pedidos | http://localhost:8080/sample-spring-webmvc/api/orders |
+| Pagamentos | http://localhost:8080/sample-spring-webmvc/api/payments/process |
 | **Jaeger UI** | http://localhost:16686 |
 | OTLP gRPC | localhost:4317 |
 | OTLP HTTP | localhost:4318 |
-| PostgreSQL | localhost:5432 |
-| JMX | localhost:9990 |
+| Management WildFly | localhost:9990 |
 
 ---
 
@@ -51,101 +81,90 @@ Abra http://localhost:16686 (Jaeger UI)
 ### Stack Docker
 
 ```bash
-# Iniciar stack completa
 ./scripts/start-stack.sh
-
-# Parar stack
 ./scripts/stop-stack.sh
 
-# Ver logs
 docker logs -f otel-jboss
-
-# Ver todos os logs
-cd docker && docker-compose logs -f
-
-# Status dos containers
-cd docker && docker-compose ps
+docker compose -f docker/docker-compose.yml logs -f
+docker compose -f docker/docker-compose.yml ps
 ```
 
 ### Testar API
 
 ```bash
-# Produtos
-curl http://localhost:8080/sample/api/products
+curl http://localhost:8080/sample-spring-webmvc/api/products
 
-# Criar cliente
-curl -X POST http://localhost:8080/sample/api/customers \
+curl -X POST http://localhost:8080/sample-spring-webmvc/api/customers \
   -H "Content-Type: application/json" \
-  -d '{"email":"test@email.com","firstName":"João","lastName":"Silva"}'
+  -d '{"email":"test@email.com","firstName":"João","lastName":"Silva","phone":"+55-11-90000"}'
 
-# Criar pedido
-curl -X POST http://localhost:8080/sample/api/orders \
+curl -X POST http://localhost:8080/sample-spring-webmvc/api/orders \
   -H "Content-Type: application/json" \
-  -d '{"customerId":1,"items":[{"productId":1,"quantity":1}],"paymentMethod":"CREDIT_CARD"}'
+  -d '{"customerId":1,"items":[{"productName":"Item","sku":"SKU-1","quantity":1,"unitPrice":10.0}]}'
 ```
 
 ### JMX - Recarregar Config
 
-```bash
-# Encontrar PID (geralmente 1 em containers Docker)
-docker exec otel-jboss ps aux | grep wildfly
+O MBean `com.otel.dynamic:type=ConfigManager` registra cerca de 30 segundos após o start.
 
-# Recarregar configuração (hot reload)
+```bash
+# Docker
 docker exec otel-jboss jcmd 1 JMX.invoke \
   com.otel.dynamic:type=ConfigManager reloadConfiguration
 
-# Habilitar debug
-docker exec otel-jboss jcmd 1 JMX.invoke \
-  com.otel.dynamic:type=ConfigManager setDebugEnabled true
+# JVM local
+jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
 
-# Verificar estado
-docker exec otel-jboss jcmd 1 JMX.invoke \
-  com.otel.dynamic:type=ConfigManager isDebugEnabled
+# Script
+./scripts/reload.sh
 ```
 
-> **Nota:** O registro do MBean é adiado em ~30 segundos após a inicialização da JVM para permitir que servidores de aplicação (WildFly/JBoss) inicializem completamente.
+Se `jcmd JMX.invoke` não estiver disponível, abra o agente JMX **depois** do boot:
+
+```bash
+jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
+  jmxremote.authenticate=false jmxremote.ssl=false
+```
+
+Opcional: `-Dotel.dynamic.watch.enabled=true` recarrega quando o arquivo JSON muda.
 
 ---
 
-## Perfis Docker Compose
+## Docker Compose v2
 
-### Jaeger (Padrão - Desenvolvimento)
 ```bash
-cd docker
-docker-compose up -d
-# ou explicitamente:
-docker-compose --profile jaeger up -d
+docker compose -f docker/docker-compose.yml up -d
+docker compose -f docker/docker-compose.yml down
 ```
 
-### Com pgAdmin
-```bash
-cd docker
-docker-compose --profile admin up -d
-# pgAdmin: http://localhost:5050
-```
+A stack padrão sobe Jaeger e WildFly. O sample usa H2 em memória.
 
 ---
 
 ## Estrutura de Arquivos
 
 ```
-java-otel-instrumentation/
+.
 ├── docker/
-│   ├── docker-compose.yml      # Stack completa
-│   ├── otel-collector-config.yaml
+│   ├── docker-compose.yml
 │   ├── Dockerfile
 │   └── configs/
-│       └── instrumentation.json
+│       ├── instrumentation.json
+│       └── standalone.conf      # anexar ao standalone.conf original
 ├── scripts/
 │   ├── build.sh
-│   ├── start-stack.sh          # Iniciar tudo
-│   ├── stop-stack.sh           # Parar tudo
-│   └── reload.sh
+│   ├── start-stack.sh
+│   ├── stop-stack.sh
+│   ├── reload.sh
+│   ├── test-instrumentation.sh
+│   └── test-jboss-eap.sh
+├── sample-projects/sample-spring-webmvc/
 ├── target/
-│   └── dynamic-instrumentation-agent-1.1.0.jar
+│   └── dynamic-instrumentation-agent-1.2.0.jar
 ├── README.md
 ├── QUICKSTART.md
 ├── ARCHITECTURE.md
+├── CHANGELOG.md
 └── ROADMAP.md
 ```
 
@@ -159,12 +178,18 @@ java-otel-instrumentation/
 | `OTEL_SERVICE_NAME` | — | Nome do serviço nos traces |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | Endpoint do collector OTLP |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Protocolo: `grpc` ou `http/protobuf` |
+| `OTEL_METRICS_EXPORTER` | `none` no sample/JBoss | Evita `UNIMPLEMENTED` no Jaeger |
+| `OTEL_LOGS_EXPORTER` | `none` no sample/JBoss | Evita `UNIMPLEMENTED` no Jaeger |
+| `OTEL_DYNAMIC_WATCH_ENABLED` | desligado | Liga o file watcher (`true`) |
+| `WILDFLY_HOME` | `/tmp/wildfly-env/wildfly` | Instalação local usada por `test-jboss-eap.sh` |
+| `WILDFLY_ADMIN_USER` / `WILDFLY_ADMIN_PASSWORD` | `admin` / `Admin#12345` | Usuário de management no Compose |
 
 ### Propriedades do Sistema
 
 | Propriedade | Padrão | Descrição |
 |-------------|--------|-----------|
 | `instrumentation.config.path` | `/opt/otel/config/instrumentation.json` | Caminho do JSON (tem precedência sobre env var) |
+| `otel.dynamic.watch.enabled` | `false` | File watcher opt-in |
 
 ---
 
@@ -176,30 +201,27 @@ Arquivo: `docker/configs/instrumentation.json`
 {
   "packages": [
     {
-      "packageName": "com.sample.app",
+      "packageName": "com.otel.sample.webmvc",
       "recursive": true,
+      "publicOnly": true,
       "annotations": [
         "org.springframework.stereotype.Service",
         "org.springframework.stereotype.Repository",
-        "org.springframework.stereotype.Controller"
+        "org.springframework.web.bind.annotation.RestController"
       ]
     }
   ],
   "instrumentations": [
     {
-      "className": "com.sample.app.ejb.service.IOrderService",
+      "className": "com.otel.sample.webmvc.service.OrderService",
       "methodName": "createOrder",
       "attributes": [
-        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.customer_id" },
-        { "argIndex": 0, "methodCall": "getPaymentMethod", "attributeName": "app.payment_method" }
-      ]
-    },
-    {
-      "className": "com.sample.app.ejb.repository.OrderRepository",
-      "methodName": "save",
-      "attributes": [
-        { "argIndex": 0, "methodCall": "getId", "attributeName": "app.order.id" },
-        { "argIndex": 0, "methodCall": "getOrderNumber", "attributeName": "app.order.number" }
+        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.order.customer_id" },
+        { "argIndex": 0, "methodCall": "getItems.size", "attributeName": "app.order.item_count" }
+      ],
+      "returnValueAttributes": [
+        { "methodCall": "getId", "attributeName": "app.order.created_id" },
+        { "methodCall": "getOrderNumber", "attributeName": "app.order.order_number" }
       ]
     }
   ]
@@ -208,14 +230,13 @@ Arquivo: `docker/configs/instrumentation.json`
 
 ### Hot Reload
 
-Para recarregar a configuração após editar o arquivo (sem reiniciar a aplicação):
+Edite o JSON montado em `docker/configs/instrumentation.json` e recarregue:
 
 ```bash
-docker exec otel-jboss jcmd 1 JMX.invoke \
-  com.otel.dynamic:type=ConfigManager reloadConfiguration
+./scripts/reload.sh
 ```
 
-> O hot reload funciona retransformando as classes já carregadas com base na nova configuração. Classes podem ser adicionadas ou removidas da instrumentação dinamicamente.
+O hot reload retransforma só as classes afetadas pelo diff (métodos, pacotes e `concreteOnly`).
 
 ---
 
@@ -223,21 +244,17 @@ docker exec otel-jboss jcmd 1 JMX.invoke \
 
 | Problema | Solução |
 |----------|---------|
-| Agente não carrega | Verificar se JAR existe em `target/` |
-| Aplicação não responde | Aguardar ~2min, ver logs: `docker logs otel-jboss` |
-| Sem traces | Verificar config JSON, habilitar debug via JMX |
-| Erro de banco | Verificar se PostgreSQL está saudável |
+| Agente não carrega | Confirme o JAR versionado em `target/` e os dois `-javaagent` |
+| WAR não faz deploy no WildFly | Inclua `jboss-deployment-structure.xml` e use o profile `-Pjboss` |
+| WildFly aborta com WFLYSRV0056 | Remova `com.sun.management.jmxremote.*` do start; abra JMX depois com `jcmd` |
+| Aplicação não responde | Aguarde o deploy, veja `docker logs otel-jboss` |
+| Sem traces | Confira o JSON, `OTEL_METRICS_EXPORTER=none` e `OTEL_LOGS_EXPORTER=none` |
+| Spans de Service ausentes no Spring Boot | Espere `Catch-up retransform complete` (~5–35s) |
 
 ### Logs
 
 ```bash
-# Logs do agente
 docker logs otel-jboss 2>&1 | grep "DynamicInstrumentation"
-
-# Logs de erro
-docker logs otel-jboss 2>&1 | grep -i error
-
-# Logs completos
 docker logs -f otel-jboss
 ```
 
@@ -245,10 +262,10 @@ docker logs -f otel-jboss
 
 ## Próximos Passos
 
-1. Verificar traces no Jaeger
-2. Editar `instrumentation.json` para adicionar mais pontos
-3. Recarregar configuração via JMX
-4. Verificar novos atributos nos traces
+1. Verificar traces no Jaeger (`OrderServiceImpl.createOrder`, `app.order.item_count`)
+2. Editar `docker/configs/instrumentation.json`
+3. Recarregar via JMX
+4. Rodar `./scripts/test-jboss-eap.sh` numa instalação local
 
 ---
 
