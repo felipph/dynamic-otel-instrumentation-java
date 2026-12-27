@@ -19,6 +19,9 @@ e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Descritor `jboss-deployment-structure.xml` para isolar SLF4J/Logback do WAR no WildFly / JBoss EAP.
 - Script `scripts/test-jboss-eap.sh` para E2E local em WildFly 35 / JBoss EAP 8, sem Docker.
 - CI multi-JDK (8, 17 e 21) com `mvn -B clean verify`, relatório JaCoCo e smoke E2E dos samples.
+- `com.otel.dynamic.jmx.JmxReloadCli`: CLI embutido no JAR para `reload`, `status`, `debug-on`/`debug-off` via JMX RMI pós-boot, substituindo `jcmd JMX.invoke` inexistente no OpenJDK.
+- `RegistryPopulator`: atualização incremental do registry sem janela vazia.
+- Suíte automatizada expandida de 33 para 99 testes, incluindo integração Byte Buddy + OTel SDK em pacote externo.
 - `CHANGELOG.md`.
 
 ### Changed
@@ -34,10 +37,16 @@ e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Cadeias como `getItems.size` e `getStatus.name` no sample WebMVC, com `ReflectionHelper$MethodKey` registrado como helper.
 - Matching de `@Service` em proxies `$$SpringCGLIB$$` e fallthrough de pacote para hierarquia de interfaces.
 - `GET /api/orders/{id}` e segunda execução de `test.sh` no sample WebMVC.
+- Isolamento do bootstrap classloader em `DynamicAgent`: gera mini-JAR temporário contendo apenas `InstrumentationAccessor.class`, evitando `IllegalAccessError` entre `'bootstrap'` e `ExtensionClassLoader`.
+- Visibilidade `public` dos helpers inlined de `DynamicAdvice`.
+- Sequences H2 do `sample-spring-batch`.
+- Degradação graciosa sem RabbitMQ no `sample-microservices`.
 
 ### Validated
 - WildFly 35.0.1.Final + JDK 21 e receita equivalente para JBoss EAP 8: append no `standalone.conf`, WAR com isolamento de logging, spans de Controller/`*ServiceImpl`, `code.instrumented.interface`, `app.order.item_count`, `app.customer.created_id` e parentesco `@Async`.
 - Reload JMX após o boot (`jcmd` / `ManagementAgent.start`). `-Dcom.sun.management.jmxremote.*` no start do WildFly permanece incompatível com `org.jboss.logmanager.LogManager`.
+- Validação E2E do watcher opt-in (`-Dotel.dynamic.watch.enabled=true`) dentro do WildFly 35.0.1.Final.
+- 8/8 execuções consecutivas de `test.sh` nos 4 samples (`webmvc`, `webflux`, `batch`, `microservices`).
 
 ## [1.1.0] - 2026-02-19
 

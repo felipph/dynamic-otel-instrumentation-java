@@ -31,6 +31,7 @@ Guia para entender, modificar e testar a extensão v1.2.0.
 │   │   └── InstrumentationDiff.java
 │   ├── config/
 │   │   ├── ConfigurationManager.java
+│   │   ├── RegistryPopulator.java
 │   │   ├── ConfigurationWatcher.java
 │   │   └── model/
 │   ├── extension/
@@ -39,7 +40,8 @@ Guia para entender, modificar e testar a extensão v1.2.0.
 │   │   └── DynamicAdvice.java
 │   ├── jmx/
 │   │   ├── ConfigManagerMBean.java
-│   │   └── ConfigManager.java
+│   │   ├── ConfigManager.java
+│   │   └── JmxReloadCli.java
 │   └── util/
 │       ├── Logger.java
 │       └── ReflectionHelper.java
@@ -91,7 +93,7 @@ Guia para entender, modificar e testar a extensão v1.2.0.
 
 ### 1. Extensão do OTel Java Agent
 
-O JAR é extensão **e** `-javaagent`. O segundo papel publica `Instrumentation` no bootstrap para hot reload.
+O JAR é extensão **e** `-javaagent`. O segundo papel publica `Instrumentation` no bootstrap para hot reload. `DynamicAgent` gera um mini-JAR temporário contendo apenas `InstrumentationAccessor.class` e anexa esse JAR ao bootstrap classloader.
 
 ### 2. Isolamento de classloader
 
@@ -142,7 +144,7 @@ WildFly local: `./scripts/test-jboss-eap.sh`.
 ### Startup Flow
 
 ```
-1. DynamicAgent.premain captura Instrumentation
+1. DynamicAgent.premain captura Instrumentation e anexa ao bootstrap um JAR temporário só com InstrumentationAccessor.class
 2. OTel Agent inicializa e descobre o módulo via SPI
 3. ConfigDrivenInstrumentationModule.typeInstrumentations()
    ├── lê instrumentation.config.path
@@ -179,8 +181,17 @@ Cria o span, detecta interface, extrai atributos via `ReflectionHelper`, captura
 #### `ConfigurationManager`
 Snapshot imutável, validação, keep-last-good.
 
+#### `RegistryPopulator`
+Atualiza o registry de forma incremental, sem limpar as chaves antes de gravar o snapshot novo.
+
+#### `DynamicAgent`
+Captura `Instrumentation` e anexa ao bootstrap classloader um JAR temporário dedicado contendo apenas `InstrumentationAccessor.class`.
+
 #### `ConfigManager` (JMX)
 `reloadConfiguration()`, diff incremental, catch-up.
+
+#### `JmxReloadCli`
+Cliente JMX RMI no próprio JAR: `reload`, `status`, `debug-on`, `debug-off`.
 
 ---
 

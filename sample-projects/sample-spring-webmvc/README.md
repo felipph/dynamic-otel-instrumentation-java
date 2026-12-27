@@ -59,8 +59,8 @@ mvn clean package -Pjboss -DskipTests
 # Or manually
 OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none java \
   -javaagent:/path/to/opentelemetry-javaagent.jar \
-  -javaagent:../../target/dynamic-instrumentation-agent-1.1.0.jar \
-  -Dotel.javaagent.extensions=../../target/dynamic-instrumentation-agent-1.1.0.jar \
+  -javaagent:../../target/dynamic-instrumentation-agent-1.2.0.jar \
+  -Dotel.javaagent.extensions=../../target/dynamic-instrumentation-agent-1.2.0.jar \
   -Dinstrumentation.config.path=src/main/resources/instrumentation.json \
   -Dotel.service.name=sample-spring-webmvc \
   -Dotel.exporter.otlp.endpoint=http://localhost:4317 \

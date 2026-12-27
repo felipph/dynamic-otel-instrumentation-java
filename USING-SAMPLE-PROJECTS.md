@@ -64,7 +64,7 @@ cd /path/to/java-otel-instrumentation
 mvn clean package -DskipTests
 ```
 
-This creates `target/dynamic-instrumentation-agent-1.1.0.jar`.
+This creates `target/dynamic-instrumentation-agent-1.2.0.jar`.
 
 ### Step 2: Start Jaeger
 
@@ -547,7 +547,7 @@ java -cp /path/to/dynamic-instrumentation-agent-1.2.0.jar \
 
 3. Check extension JAR exists:
    ```bash
-   ls -la target/dynamic-instrumentation-agent-1.1.0.jar
+   ls -la target/dynamic-instrumentation-agent-1.2.0.jar
    ```
 
 ### No Traces in Jaeger

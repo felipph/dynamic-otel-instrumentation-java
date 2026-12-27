@@ -78,7 +78,7 @@ A extensão **não** registra um `TypeInstrumentation` por classe ou por pacote.
 │       └── ConfigManager (JMX, registro adiado ~30s)                │
 │                                                                    │
 │  agent/                                                            │
-│       ├── DynamicAgent          captura Instrumentation            │
+│       ├── DynamicAgent          só InstrumentationAccessor no boot │
 │       ├── InstrumentationAccessor                                  │
 │       ├── DynamicInstrumentationConfig  registry via System props  │
 │       └── InstrumentationDiff                                      │
@@ -87,9 +87,10 @@ A extensão **não** registra um `TypeInstrumentation` por classe ou por pacote.
 │       ├── GlobalTypeInstrumentation  matcher único                 │
 │       └── DynamicAdvice              spans + atributos             │
 │                                                                    │
-│  jmx/     ConfigManager + ConfigManagerMBean                       │
+│  jmx/     ConfigManager + ConfigManagerMBean + JmxReloadCli        │
 │  util/    Logger, ReflectionHelper                                 │
-│  config/  ConfigurationManager, ConfigurationWatcher, model/*      │
+│  config/  ConfigurationManager, RegistryPopulator,                 │
+│           ConfigurationWatcher, model/*                            │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -98,9 +99,9 @@ Pastas reais em `src/main/java/com/otel/dynamic/`:
 | Pacote | Papel |
 |--------|--------|
 | `agent/` | `DynamicAgent`, `InstrumentationAccessor`, `DynamicInstrumentationConfig`, `InstrumentationDiff` |
-| `config/` | carga JSON, snapshot imutável, watcher opt-in, modelos |
+| `config/` | carga JSON, snapshot imutável, `RegistryPopulator`, watcher opt-in, modelos |
 | `extension/` | SPI, `GlobalTypeInstrumentation`, `DynamicAdvice` |
-| `jmx/` | MBean de reload e debug |
+| `jmx/` | MBean de reload e debug, `JmxReloadCli` |
 | `util/` | `Logger`, `ReflectionHelper` |
 
 ---
@@ -109,7 +110,7 @@ Pastas reais em `src/main/java/com/otel/dynamic/`:
 
 ```
 Bootstrap Classloader
-  └── InstrumentationAccessor (publicado por DynamicAgent.premain)
+  └── InstrumentationAccessor (único tipo no mini-JAR temporário anexado por DynamicAgent.premain)
 
 Agent Classloader
   └── OTel Java Agent + esta extensão
@@ -138,7 +139,8 @@ JVM Start
     │  -Dinstrumentation.config.path=...
     ▼
 1. DynamicAgent.premain
-     captura Instrumentation e faz append no bootstrap
+     captura Instrumentation; gera JAR temporário só com InstrumentationAccessor.class
+     e anexa esse JAR ao bootstrap classloader
     ▼
 2. OTel Agent descobre ConfigDrivenInstrumentationModule via SPI
     ▼
