@@ -150,6 +150,29 @@ public class InstrumentationDiffTest {
     }
 
     @Test
+    public void testToStringFormat() {
+        testToStringDoesNotThrowAndFormatsCounts();
+    }
+
+    @Test
+    public void testToStringDoesNotThrowAndFormatsCounts() {
+        Map<String, String> oldChecksums = new HashMap<>();
+        oldChecksums.put("com.example.Service#process", "abc123");
+        oldChecksums.put("com.example.Service#oldMethod", "def456");
+        oldChecksums.put("com.example.Handler#handle", "oldhash");
+
+        Map<String, String> newChecksums = new HashMap<>();
+        newChecksums.put("com.example.Service#process", "abc123");
+        newChecksums.put("com.example.Handler#handle", "newhash");
+        newChecksums.put("com.example.NewService#run", "ghi789");
+
+        InstrumentationDiff diff = InstrumentationDiff.compute(oldChecksums, newChecksums);
+        String formatted = diff.toString();
+
+        assertEquals("InstrumentationDiff[addedOrChanged=2, removed=1, unchanged=1]", formatted);
+    }
+
+    @Test
     public void testSameContentNoChanges() {
         Map<String, String> oldChecksums = new HashMap<>();
         oldChecksums.put("com.example.Service#process", "abc123");

@@ -111,7 +111,7 @@ public class InstrumentationDiff {
 
     @Override
     public String toString() {
-        return String.format("InstrumentationDiff[added=%d, changed=%d (in addedOrChanged), removed=%d, unchanged=%d]",
+        return String.format("InstrumentationDiff[addedOrChanged=%d, removed=%d, unchanged=%d]",
                 addedOrChanged.size(), removed.size(), unchanged.size());
     }
 }
