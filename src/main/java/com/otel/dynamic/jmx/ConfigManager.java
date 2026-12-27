@@ -1,14 +1,14 @@
 package com.otel.dynamic.jmx;
 
+import com.otel.dynamic.agent.DynamicInstrumentationConfig;
 import com.otel.dynamic.agent.InstrumentationAccessor;
 import com.otel.dynamic.agent.InstrumentationDiff;
 import com.otel.dynamic.config.ConfigurationManager;
-import com.otel.dynamic.config.model.AttributeDefinition;
+import com.otel.dynamic.config.ConfigurationWatcher;
+import com.otel.dynamic.config.RegistryPopulator;
 import com.otel.dynamic.config.model.InstrumentationConfig;
 import com.otel.dynamic.config.model.MethodConfig;
 import com.otel.dynamic.config.model.PackageConfig;
-import com.otel.dynamic.config.model.ReturnValueAttribute;
-import com.otel.dynamic.agent.DynamicInstrumentationConfig;
 import com.otel.dynamic.util.Logger;
 
 import javax.management.InstanceAlreadyExistsException;
@@ -17,11 +17,16 @@ import javax.management.ObjectName;
 import java.lang.annotation.Annotation;
 import java.lang.instrument.Instrumentation;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * JMX implementation for configuration management.
@@ -34,8 +39,13 @@ public class ConfigManager implements ConfigManagerMBean {
     private static final String MBEAN_NAME = "com.otel.dynamic:type=ConfigManager";
 
     private final ConfigurationManager configManager;
+    private final ReentrantLock reloadLock = new ReentrantLock();
 
     private static volatile ConfigManager instance;
+
+    private ConfigurationWatcher watcher;
+    private Thread mbeanRegistrationThread;
+    private Thread initialRetransformThread;
 
     /**
      * Get the singleton instance of ConfigManager.
@@ -69,6 +79,9 @@ public class ConfigManager implements ConfigManagerMBean {
             instance = new ConfigManager(configManager);
             instance.deferMBeanRegistration();
             instance.deferInitialRetransform();
+            instance.startWatcherIfEnabled(
+                    ConfigurationWatcher.DEFAULT_DEBOUNCE_MS,
+                    ConfigurationWatcher.DEFAULT_POLL_INTERVAL_MS);
         }
         return instance;
     }
@@ -95,6 +108,7 @@ public class ConfigManager implements ConfigManagerMBean {
             }
         }, "DynamicInstrumentation-InitialRetransform");
         t.setDaemon(true);
+        initialRetransformThread = t;
         t.start();
     }
 
@@ -103,76 +117,71 @@ public class ConfigManager implements ConfigManagerMBean {
      * (package rules, explicit classes, or hierarchy under configured interfaces).
      */
     void retransformAllMatchingClasses() {
-        Instrumentation inst = InstrumentationAccessor.getInstrumentation();
-        if (inst == null) {
-            Logger.warn("Instrumentation instance not available - skipping catch-up retransform. "
-                    + "Add this JAR as -javaagent for hot reload / catch-up support.");
-            return;
-        }
-
-        InstrumentationConfig config = configManager.getConfig();
-        if (config == null) {
-            return;
-        }
-
-        Set<String> explicitClassNames = new HashSet<>();
-        if (config.getInstrumentations() != null) {
-            for (MethodConfig mc : config.getInstrumentations()) {
-                if (mc.getClassName() != null) {
-                    explicitClassNames.add(mc.getClassName());
-                }
-            }
-        }
-
-        List<PackageConfig> packages = config.getPackages() != null
-                ? config.getPackages()
-                : java.util.Collections.<PackageConfig>emptyList();
-
-        Set<Class<?>> toRetransform = new HashSet<>();
-        for (Class<?> clazz : inst.getAllLoadedClasses()) {
-            if (!inst.isModifiableClass(clazz)) {
-                continue;
-            }
-            if (clazz.isInterface() || clazz.isAnnotation() || clazz.isArray() || clazz.isPrimitive()) {
-                continue;
-            }
-            if (shouldRetransform(clazz, explicitClassNames, packages)) {
-                toRetransform.add(clazz);
-            }
-        }
-
-        if (toRetransform.isEmpty()) {
-            Logger.info("Catch-up retransform: no matching loaded classes");
-            return;
-        }
-
+        reloadLock.lock();
         try {
-            List<String> names = new ArrayList<>();
-            for (Class<?> c : toRetransform) {
-                names.add(c.getName());
+            Instrumentation inst = InstrumentationAccessor.getInstrumentation();
+            if (inst == null) {
+                Logger.warn("Instrumentation instance not available - skipping catch-up retransform. "
+                        + "Add this JAR as -javaagent for hot reload / catch-up support.");
+                return;
             }
-            names.sort(String::compareTo);
-            Logger.info("Catch-up retransform: " + toRetransform.size() + " classes: " + names);
-            inst.retransformClasses(toRetransform.toArray(new Class<?>[0]));
-            Logger.info("Catch-up retransform complete");
-        } catch (Exception e) {
-            Logger.error("Catch-up retransform failed", e);
+
+            ConfigurationManager.ConfigSnapshot snapshot = configManager.getCurrentConfig();
+            if (snapshot == null || snapshot.getConfig() == null) {
+                return;
+            }
+
+            Set<Class<?>> toRetransform = collectMatchingClasses(inst, snapshot, null);
+            if (toRetransform.isEmpty()) {
+                Logger.info("Catch-up retransform: no matching loaded classes");
+                return;
+            }
+
+            try {
+                List<String> names = new ArrayList<String>();
+                for (Class<?> c : toRetransform) {
+                    names.add(c.getName());
+                }
+                names.sort(String::compareTo);
+                Logger.info("Catch-up retransform: " + toRetransform.size() + " classes: " + names);
+                inst.retransformClasses(toRetransform.toArray(new Class<?>[0]));
+                Logger.info("Catch-up retransform complete");
+            } catch (Exception e) {
+                Logger.error("Catch-up retransform failed", e);
+            }
+        } finally {
+            reloadLock.unlock();
         }
     }
 
     /**
-     * Runtime equivalent of GlobalTypeInstrumentation type matching for catch-up.
+     * Runtime equivalent of GlobalTypeInstrumentation type matching for catch-up
+     * and matcher-wide hot reload.
      */
-    private boolean shouldRetransform(Class<?> clazz, Set<String> explicitClassNames, List<PackageConfig> packages) {
+    boolean matchesConfig(Class<?> clazz, ConfigurationManager.ConfigSnapshot snapshot) {
+        if (clazz == null || snapshot == null || snapshot.getConfig() == null) {
+            return false;
+        }
+        if (clazz.isInterface() || clazz.isAnnotation() || clazz.isArray() || clazz.isPrimitive()) {
+            return false;
+        }
+
+        InstrumentationConfig config = snapshot.getConfig();
         String name = clazz.getName();
 
-        if (explicitClassNames.contains(name)) {
+        if (Modifier.isAbstract(clazz.getModifiers()) && shouldSkipAbstract(clazz, snapshot)) {
+            return false;
+        }
+
+        if (snapshot.hasConfigForClass(name)) {
             return true;
         }
 
-        // Package + annotation (walk superclasses for CGLIB proxies)
+        List<PackageConfig> packages = config.getPackages() != null
+                ? config.getPackages()
+                : Collections.<PackageConfig>emptyList();
         for (PackageConfig pkg : packages) {
-            if (!isInPackage(name, pkg)) {
+            if (!ConfigurationManager.matchesPackage(name, pkg)) {
                 continue;
             }
             List<String> annotations = pkg.getAnnotations();
@@ -184,30 +193,76 @@ public class ConfigManager implements ConfigManagerMBean {
             }
         }
 
-        // Implements a configured interface (or superclass does)
+        Set<String> configuredClasses = configuredClassNames(config);
+        return implementsConfiguredType(clazz, configuredClasses, new HashSet<Class<?>>());
+    }
+
+    private boolean shouldSkipAbstract(Class<?> clazz, ConfigurationManager.ConfigSnapshot snapshot) {
+        InstrumentationConfig config = snapshot.getConfig();
+        if (config != null && Boolean.TRUE.equals(config.getConcreteOnly())) {
+            return true;
+        }
+        if (config == null || config.getInstrumentations() == null) {
+            return false;
+        }
+        for (MethodConfig mc : config.getInstrumentations()) {
+            if (mc == null || mc.getMethodName() == null) {
+                continue;
+            }
+            if (configManager.isConcreteOnlyForHierarchy(clazz, clazz.getName(), mc.getMethodName())) {
+                return true;
+            }
+        }
+        return configManager.isConcreteOnlyForHierarchy(clazz, clazz.getName(), "*");
+    }
+
+    private static Set<String> configuredClassNames(InstrumentationConfig config) {
+        Set<String> names = new HashSet<String>();
+        if (config == null || config.getInstrumentations() == null) {
+            return names;
+        }
+        for (MethodConfig mc : config.getInstrumentations()) {
+            if (mc != null && mc.getClassName() != null && !mc.getClassName().isEmpty()) {
+                names.add(mc.getClassName());
+            }
+        }
+        return names;
+    }
+
+    private boolean implementsConfiguredType(Class<?> clazz, Set<String> configuredClasses, Set<Class<?>> visited) {
         Class<?> current = clazz;
         while (current != null && current != Object.class) {
-            for (Class<?> iface : current.getInterfaces()) {
-                if (explicitClassNames.contains(iface.getName())) {
-                    return true;
-                }
+            if (current != clazz && configuredClasses.contains(current.getName())) {
+                return true;
+            }
+            if (walkInterfaces(current, configuredClasses, visited)) {
+                return true;
             }
             current = current.getSuperclass();
         }
-
         return false;
     }
 
-    private static boolean isInPackage(String className, PackageConfig pkg) {
-        String packageName = pkg.getPackageName();
-        if (packageName == null || !className.startsWith(packageName + ".")) {
+    private boolean walkInterfaces(Class<?> type, Set<String> configuredClasses, Set<Class<?>> visited) {
+        Class<?>[] interfaces;
+        try {
+            interfaces = type.getInterfaces();
+        } catch (Throwable ignored) {
             return false;
         }
-        if (pkg.isRecursive()) {
-            return true;
+        for (int i = 0; i < interfaces.length; i++) {
+            Class<?> iface = interfaces[i];
+            if (iface == null || !visited.add(iface)) {
+                continue;
+            }
+            if (configuredClasses.contains(iface.getName())) {
+                return true;
+            }
+            if (walkInterfaces(iface, configuredClasses, visited)) {
+                return true;
+            }
         }
-        String remainder = className.substring(packageName.length() + 1);
-        return !remainder.contains(".");
+        return false;
     }
 
     private static boolean hasAnyAnnotationInHierarchy(Class<?> clazz, List<String> annotationNames) {
@@ -226,6 +281,30 @@ public class ConfigManager implements ConfigManagerMBean {
         return false;
     }
 
+    private Set<Class<?>> collectMatchingClasses(
+            Instrumentation inst,
+            ConfigurationManager.ConfigSnapshot first,
+            ConfigurationManager.ConfigSnapshot second) {
+        Set<Class<?>> toRetransform = new HashSet<Class<?>>();
+        Class<?>[] loaded = inst.getAllLoadedClasses();
+        if (loaded == null) {
+            return toRetransform;
+        }
+        for (int i = 0; i < loaded.length; i++) {
+            Class<?> clazz = loaded[i];
+            if (clazz == null || !inst.isModifiableClass(clazz)) {
+                continue;
+            }
+            if (clazz.isInterface() || clazz.isAnnotation() || clazz.isArray() || clazz.isPrimitive()) {
+                continue;
+            }
+            if (matchesConfig(clazz, first) || (second != null && matchesConfig(clazz, second))) {
+                toRetransform.add(clazz);
+            }
+        }
+        return toRetransform;
+    }
+
     /**
      * Schedule MBean registration on a daemon thread after a delay,
      * giving WildFly time to fully boot and set up its classloaders.
@@ -236,25 +315,90 @@ public class ConfigManager implements ConfigManagerMBean {
                 Logger.info("MBean registration deferred, waiting for server startup...");
                 Thread.sleep(MBEAN_REGISTRATION_DELAY_MS);
 
-                for (int attempt = 1; attempt <= MBEAN_REGISTRATION_MAX_RETRIES; attempt++) {
-                    try {
-                        registerMBean();
-                        return;
-                    } catch (Exception e) {
-                        Logger.warn("MBean registration attempt " + attempt + " failed: " + e.getMessage());
-                        if (attempt < MBEAN_REGISTRATION_MAX_RETRIES) {
-                            Thread.sleep(MBEAN_REGISTRATION_RETRY_MS);
-                        }
-                    }
+                boolean registered = registerMBeanWithRetry(
+                        MBEAN_REGISTRATION_MAX_RETRIES,
+                        MBEAN_REGISTRATION_RETRY_MS,
+                        new Callable<Void>() {
+                            @Override
+                            public Void call() throws Exception {
+                                registerMBean();
+                                return null;
+                            }
+                        });
+                if (!registered) {
+                    Logger.error("MBean registration failed after " + MBEAN_REGISTRATION_MAX_RETRIES + " attempts");
                 }
-                Logger.error("MBean registration failed after " + MBEAN_REGISTRATION_MAX_RETRIES + " attempts");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 Logger.warn("MBean registration thread interrupted");
             }
         }, "DynamicInstrumentation-MBeanRegistration");
         registrationThread.setDaemon(true);
+        mbeanRegistrationThread = registrationThread;
         registrationThread.start();
+    }
+
+    /**
+     * Retry MBean registration until success or {@code maxRetries} is exhausted.
+     * Package-private so tests can exercise the loop with millisecond delays.
+     *
+     * @return {@code true} if an attempt succeeded
+     */
+    boolean registerMBeanWithRetry(int maxRetries, long retryDelayMs, Callable<Void> registerAttempt) {
+        int retries = maxRetries > 0 ? maxRetries : 1;
+        for (int attempt = 1; attempt <= retries; attempt++) {
+            try {
+                registerAttempt.call();
+                return true;
+            } catch (Exception e) {
+                Logger.warn("MBean registration attempt " + attempt + " failed: " + e.getMessage());
+                if (attempt < retries) {
+                    try {
+                        Thread.sleep(Math.max(0L, retryDelayMs));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        Logger.warn("MBean registration retry interrupted");
+                        return false;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Start {@link ConfigurationWatcher} when the opt-in flag is set.
+     * Package-private so tests can use a short poll interval.
+     */
+    void startWatcherIfEnabled(long debounceMs, long pollIntervalMs) {
+        boolean watchEnabled = Boolean.getBoolean("otel.dynamic.watch.enabled")
+                || "true".equalsIgnoreCase(System.getenv("OTEL_DYNAMIC_WATCH_ENABLED"));
+        if (!watchEnabled) {
+            return;
+        }
+        String path = configManager.getConfigFilePath();
+        if (path == null) {
+            return;
+        }
+        stopWatcher();
+        watcher = new ConfigurationWatcher(path, new Runnable() {
+            @Override
+            public void run() {
+                reloadConfiguration();
+            }
+        }, debounceMs, pollIntervalMs);
+        watcher.start();
+    }
+
+    boolean isWatcherRunning() {
+        return watcher != null && watcher.isRunning();
+    }
+
+    private void stopWatcher() {
+        if (watcher != null) {
+            watcher.stop();
+            watcher = null;
+        }
     }
 
     /**
@@ -266,23 +410,23 @@ public class ConfigManager implements ConfigManagerMBean {
 
     /**
      * Register this MBean with the platform MBean server.
+     * {@link InstanceAlreadyExistsException} (or an already registered name) is
+     * treated as success; any other failure is rethrown so the retry loop can run.
      */
-    private void registerMBean() {
+    void registerMBean() throws Exception {
+        MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
+        ObjectName name = new ObjectName(MBEAN_NAME);
+
+        if (mbs.isRegistered(name)) {
+            Logger.warn("ConfigManager MBean already registered");
+            return;
+        }
+
         try {
-            MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
-            ObjectName name = new ObjectName(MBEAN_NAME);
-
-            if (!mbs.isRegistered(name)) {
-                mbs.registerMBean(this, name);
-                Logger.info("ConfigManager MBean registered: " + MBEAN_NAME);
-            } else {
-                Logger.warn("ConfigManager MBean already registered");
-            }
-
+            mbs.registerMBean(this, name);
+            Logger.info("ConfigManager MBean registered: " + MBEAN_NAME);
         } catch (InstanceAlreadyExistsException e) {
             Logger.warn("ConfigManager MBean already exists, skipping registration");
-        } catch (Exception e) {
-            Logger.error("Failed to register ConfigManager MBean", e);
         }
     }
 
@@ -306,165 +450,164 @@ public class ConfigManager implements ConfigManagerMBean {
 
     @Override
     public boolean reloadConfiguration() {
+        reloadLock.lock();
         try {
             Logger.info("Configuration reload requested via JMX");
 
-            // 1. Snapshot current checksums before clearing
+            ConfigurationManager.ConfigSnapshot oldSnapshot = configManager.getCurrentConfig();
             Map<String, String> oldChecksums = DynamicInstrumentationConfig.getAllChecksums();
-            Logger.debug("Snapshot of " + oldChecksums.size() + " existing instrumentation entries");
+            String oldMetaChecksum = DynamicInstrumentationConfig.getMetaChecksum();
 
-            // 2. Reload configuration from file
-            configManager.loadConfiguration();
+            boolean loaded = configManager.reloadConfiguration();
+            if (!loaded) {
+                Logger.error("Configuration reload failed; keeping last good configuration and registry");
+                return false;
+            }
 
-            // 3. Update DynamicInstrumentationConfig registry (populates new checksums)
-            updateDynamicRegistry();
+            RegistryPopulator.populate(configManager.getConfig());
 
-            // 4. Compute diff and trigger incremental retransformation
-            retransformClassesIncremental(oldChecksums);
+            String newMetaChecksum = DynamicInstrumentationConfig.getMetaChecksum();
+            Map<String, String> newChecksums = DynamicInstrumentationConfig.getAllChecksums();
 
-            return true;
+            Instrumentation inst = InstrumentationAccessor.getInstrumentation();
+            if (inst == null) {
+                Logger.warn("Instrumentation instance not available - cannot retransform classes. "
+                        + "Make sure the agent is configured as a javaagent.");
+                return false;
+            }
+
+            ConfigurationManager.ConfigSnapshot newSnapshot = configManager.getCurrentConfig();
+            try {
+                if (!Objects.equals(oldMetaChecksum, newMetaChecksum)) {
+                    retransformMatchingOldOrNew(inst, oldSnapshot, newSnapshot);
+                } else {
+                    retransformClassesIncremental(inst, oldChecksums, newChecksums);
+                }
+                return true;
+            } catch (Exception e) {
+                Logger.error("Failed to retransform classes after configuration reload", e);
+                return false;
+            }
         } catch (Exception e) {
             Logger.error("Failed to reload configuration via JMX", e);
             return false;
+        } finally {
+            reloadLock.unlock();
         }
     }
-    
-    private void updateDynamicRegistry() {
-        try {
-            InstrumentationConfig config = configManager.getConfig();
-            if (config != null && config.getInstrumentations() != null) {
-                DynamicInstrumentationConfig.clear();
-                for (MethodConfig mc : config.getInstrumentations()) {
-                    // Convert AttributeDefinitions to simple AttributeRules
-                    List<DynamicInstrumentationConfig.AttributeRule> rules = new ArrayList<>();
-                    if (mc.getAttributes() != null) {
-                        for (AttributeDefinition attr : mc.getAttributes()) {
-                            rules.add(new DynamicInstrumentationConfig.AttributeRule(
-                                    attr.getArgIndex(), attr.getMethodCall(), attr.getAttributeName()));
-                        }
-                    }
-                    DynamicInstrumentationConfig.register(mc.getClassName(), mc.getMethodName(), rules);
 
-                    // Register return value attribute extraction rules
-                    if (mc.getReturnValueAttributes() != null && !mc.getReturnValueAttributes().isEmpty()) {
-                        List<DynamicInstrumentationConfig.ReturnValueRule> returnRules = new ArrayList<>();
-                        for (ReturnValueAttribute attr : mc.getReturnValueAttributes()) {
-                            returnRules.add(new DynamicInstrumentationConfig.ReturnValueRule(
-                                    attr.getMethodCall(), attr.getAttributeName()));
-                        }
-                        DynamicInstrumentationConfig.registerReturn(mc.getClassName(), mc.getMethodName(), returnRules);
-                    }
-                }
-                Logger.info("DynamicInstrumentationConfig registry updated");
-            }
-        } catch (Exception e) {
-            Logger.error("Failed to update DynamicInstrumentationConfig registry", e);
+    private void retransformMatchingOldOrNew(
+            Instrumentation inst,
+            ConfigurationManager.ConfigSnapshot oldSnapshot,
+            ConfigurationManager.ConfigSnapshot newSnapshot) throws Exception {
+        Set<Class<?>> toRetransform = collectMatchingClasses(inst, oldSnapshot, newSnapshot);
+        if (toRetransform.isEmpty()) {
+            Logger.info("Matcher-wide reload: no matching loaded classes");
+            return;
         }
+        Logger.info("Matcher-wide reload: retransforming " + toRetransform.size() + " classes");
+        inst.retransformClasses(toRetransform.toArray(new Class<?>[0]));
+        Logger.info("Matcher-wide retransformation complete");
     }
-    
+
     /**
      * Perform incremental retransformation by comparing old and new checksums.
      * Only classes affected by configuration changes are retransformed.
-     *
-     * @param oldChecksums checksum snapshot before configuration reload
      */
-    private void retransformClassesIncremental(Map<String, String> oldChecksums) {
-        Instrumentation inst = InstrumentationAccessor.getInstrumentation();
-        if (inst == null) {
-            Logger.warn("Instrumentation instance not available - cannot retransform classes. " +
-                    "Make sure the agent is configured as a javaagent.");
-            return;
-        }
-
-        // Compute diff between old and new configurations
-        Map<String, String> newChecksums = DynamicInstrumentationConfig.getAllChecksums();
+    private void retransformClassesIncremental(
+            Instrumentation inst,
+            Map<String, String> oldChecksums,
+            Map<String, String> newChecksums) throws Exception {
         InstrumentationDiff diff = InstrumentationDiff.compute(oldChecksums, newChecksums);
 
-        Logger.info("Instrumentation diff: added/changed=" + diff.getAddedOrChanged().size() +
-                ", removed=" + diff.getRemoved().size() +
-                ", unchanged=" + diff.getUnchanged().size());
+        Logger.info("Instrumentation diff: added/changed=" + diff.getAddedOrChanged().size()
+                + ", removed=" + diff.getRemoved().size()
+                + ", unchanged=" + diff.getUnchanged().size());
 
-        // If no changes, skip retransformation entirely
         if (!diff.hasChanges()) {
             Logger.info("No configuration changes detected - skipping retransformation");
             return;
         }
 
-        // Get all affected class#method entries
         Set<String> affected = diff.getAffected();
         Logger.info("Retransforming classes affected by " + affected.size() + " configuration changes...");
 
-        try {
-            Class<?>[] loadedClasses = inst.getAllLoadedClasses();
-            Set<Class<?>> classesToRetransform = new HashSet<>();
+        Class<?>[] loadedClasses = inst.getAllLoadedClasses();
+        Set<Class<?>> classesToRetransform = new HashSet<Class<?>>();
 
-            // Build a set of affected class names (without method)
-            Set<String> affectedClassNames = new HashSet<>();
-            for (String classMethod : affected) {
-                int hashIndex = classMethod.indexOf('#');
-                if (hashIndex > 0) {
-                    affectedClassNames.add(classMethod.substring(0, hashIndex));
-                }
+        Set<String> affectedClassNames = new HashSet<String>();
+        for (String classMethod : affected) {
+            int hashIndex = classMethod.indexOf('#');
+            if (hashIndex > 0) {
+                affectedClassNames.add(classMethod.substring(0, hashIndex));
             }
+        }
 
-            for (Class<?> clazz : loadedClasses) {
-                if (!inst.isModifiableClass(clazz)) {
+        if (loadedClasses != null) {
+            for (int i = 0; i < loadedClasses.length; i++) {
+                Class<?> clazz = loadedClasses[i];
+                if (clazz == null || !inst.isModifiableClass(clazz)) {
+                    continue;
+                }
+                if (clazz.isInterface() || clazz.isAnnotation() || clazz.isArray() || clazz.isPrimitive()) {
                     continue;
                 }
 
                 String className = clazz.getName();
-
-                // Check if this class is directly affected
-                if (affectedClassNames.contains(className)) {
-                    classesToRetransform.add(clazz);
-                    continue;
-                }
-
-                // Check if class implements an affected interface or extends an affected class
-                boolean isAffected = isClassAffectedByDiff(clazz, affectedClassNames);
-
-                if (isAffected) {
+                if (affectedClassNames.contains(className) || isClassAffectedByDiff(clazz, affectedClassNames)) {
                     classesToRetransform.add(clazz);
                 }
             }
+        }
 
-            if (!classesToRetransform.isEmpty()) {
-                Logger.info("Retransforming " + classesToRetransform.size() + " classes (incremental)...");
-                inst.retransformClasses(classesToRetransform.toArray(new Class<?>[0]));
-                Logger.info("Incremental retransformation complete");
-            } else {
-                Logger.info("No matching loaded classes found for affected configurations");
-            }
-        } catch (Exception e) {
-            Logger.error("Failed to retransform classes incrementally", e);
+        if (!classesToRetransform.isEmpty()) {
+            Logger.info("Retransforming " + classesToRetransform.size() + " classes (incremental)...");
+            inst.retransformClasses(classesToRetransform.toArray(new Class<?>[0]));
+            Logger.info("Incremental retransformation complete");
+        } else {
+            Logger.info("No matching loaded classes found for affected configurations");
         }
     }
 
     /**
      * Check if a class is affected by the diff through its hierarchy (interfaces/superclasses).
+     * Superinterfaces are walked recursively.
      */
     private boolean isClassAffectedByDiff(Class<?> clazz, Set<String> affectedClassNames) {
-        // Check direct interfaces
-        for (Class<?> iface : clazz.getInterfaces()) {
-            if (affectedClassNames.contains(iface.getName())) {
-                return true;
-            }
-        }
-
-        // Check superclass chain and their interfaces
-        Class<?> current = clazz.getSuperclass();
+        Set<Class<?>> visited = new HashSet<Class<?>>();
+        Class<?> current = clazz;
         while (current != null && current != Object.class) {
-            if (affectedClassNames.contains(current.getName())) {
+            if (current != clazz && affectedClassNames.contains(current.getName())) {
                 return true;
             }
-            for (Class<?> iface : current.getInterfaces()) {
-                if (affectedClassNames.contains(iface.getName())) {
-                    return true;
-                }
+            if (hierarchyContainsAffected(current, affectedClassNames, visited)) {
+                return true;
             }
             current = current.getSuperclass();
         }
+        return false;
+    }
 
+    private boolean hierarchyContainsAffected(
+            Class<?> type, Set<String> affectedClassNames, Set<Class<?>> visited) {
+        Class<?>[] interfaces;
+        try {
+            interfaces = type.getInterfaces();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        for (int i = 0; i < interfaces.length; i++) {
+            Class<?> iface = interfaces[i];
+            if (iface == null || !visited.add(iface)) {
+                continue;
+            }
+            if (affectedClassNames.contains(iface.getName())) {
+                return true;
+            }
+            if (hierarchyContainsAffected(iface, affectedClassNames, visited)) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -472,8 +615,6 @@ public class ConfigManager implements ConfigManagerMBean {
     public String getConfigFilePath() {
         return configManager.getConfigFilePath();
     }
-    
-    // ... rest of the file ...
 
     @Override
     public int getInstrumentationCount() {
@@ -495,7 +636,20 @@ public class ConfigManager implements ConfigManagerMBean {
     @Override
     public int getInstrumentedClassCount() {
         InstrumentationConfig config = configManager.getConfig();
-        return config != null ? config.size() : 0;
+        if (config == null || config.getInstrumentations() == null) {
+            return 0;
+        }
+        Set<String> classNames = new HashSet<String>();
+        for (MethodConfig mc : config.getInstrumentations()) {
+            if (mc == null) {
+                continue;
+            }
+            String className = mc.getClassName();
+            if (className != null && !className.isEmpty()) {
+                classNames.add(className);
+            }
+        }
+        return classNames.size();
     }
 
     /**
@@ -503,8 +657,21 @@ public class ConfigManager implements ConfigManagerMBean {
      */
     public static synchronized void shutdown() {
         if (instance != null) {
+            instance.stopWatcher();
+            instance.interruptBackgroundThreads();
             instance.unregisterMBean();
             instance = null;
+        }
+    }
+
+    private void interruptBackgroundThreads() {
+        if (mbeanRegistrationThread != null) {
+            mbeanRegistrationThread.interrupt();
+            mbeanRegistrationThread = null;
+        }
+        if (initialRetransformThread != null) {
+            initialRetransformThread.interrupt();
+            initialRetransformThread = null;
         }
     }
 }
