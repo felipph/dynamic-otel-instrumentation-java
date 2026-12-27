@@ -25,7 +25,13 @@ public class OrderMessageProducer {
 
     public void sendOrder(Order order) {
         log.info("Sending order to queue: {} - Queue: {}", order.getOrderId(), orderQueue.getName());
-        rabbitTemplate.convertAndSend(orderQueue.getName(), order);
-        log.debug("Order sent successfully: {}", order.getOrderId());
+        try {
+            rabbitTemplate.convertAndSend(orderQueue.getName(), order);
+            log.debug("Order sent successfully: {}", order.getOrderId());
+        } catch (Exception e) {
+            // HTTP smoke must remain usable when RabbitMQ/Docker is unavailable.
+            log.warn("RabbitMQ unavailable, order {} kept without async processing: {}",
+                    order.getOrderId(), e.getMessage());
+        }
     }
 }

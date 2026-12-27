@@ -48,8 +48,15 @@ docker run -d --name jaeger \
 # Using the startup script
 ./scripts/start.sh
 
-# Or manually
+# Fat-jar padrão (executável)
 mvn clean package -DskipTests
+
+# WAR para WildFly / JBoss EAP 8 (Jakarta EE 10)
+mvn clean package -Pjboss -DskipTests
+# gera target/sample-spring-webmvc.war
+# contexto: http://localhost:8080/sample-spring-webmvc/api/...
+
+# Or manually
 OTEL_LOGS_EXPORTER=none OTEL_METRICS_EXPORTER=none java \
   -javaagent:/path/to/opentelemetry-javaagent.jar \
   -javaagent:../../target/dynamic-instrumentation-agent-1.1.0.jar \

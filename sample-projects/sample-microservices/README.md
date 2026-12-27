@@ -71,6 +71,8 @@ Then run the application:
 ./scripts/run.sh 8080
 ```
 
+HTTP smoke without Docker/RabbitMQ is supported: `/api/health` and `/api/orders` work with `management.health.rabbit.enabled=false` (default). If the broker is down, publish failures are logged and the order stays `CREATED`. To require broker health again, export `MANAGEMENT_HEALTH_RABBIT_ENABLED=true`. You can also start with `SPRING_AUTOCONFIGURE_EXCLUDE=org.springframework.boot.autoconfigure.amqp.RabbitAutoConfiguration` if you want to skip AMQP entirely.
+
 ### Option 2: Full Docker Compose Stack (Two Instances)
 
 This starts two microservice instances, RabbitMQ, Jaeger, and OTel Collector:

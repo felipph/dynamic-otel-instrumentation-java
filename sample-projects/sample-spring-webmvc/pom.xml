@@ -14,11 +14,13 @@
     <groupId>com.otel.sample</groupId>
     <artifactId>sample-spring-webmvc</artifactId>
     <version>1.0.0</version>
+    <packaging>${packaging.type}</packaging>
     <name>Sample Spring Web MVC</name>
     <description>Sample project demonstrating dynamic instrumentation with Spring Web MVC, Async, and Virtual Threads</description>
 
     <properties>
         <java.version>21</java.version>
+        <packaging.type>jar</packaging.type>
     </properties>
 
     <dependencies>
@@ -63,4 +65,23 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>jboss</id>
+            <properties>
+                <packaging.type>war</packaging.type>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-starter-tomcat</artifactId>
+                    <scope>provided</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <finalName>sample-spring-webmvc</finalName>
+            </build>
+        </profile>
+    </profiles>
 </project>

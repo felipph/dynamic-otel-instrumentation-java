@@ -11,6 +11,7 @@ This directory contains sample Spring Boot projects demonstrating the dynamic Op
 | [sample-spring-webmvc](./sample-spring-webmvc) | Traditional Spring MVC REST API | 8080 | Spring Web MVC, JPA, Async, Virtual Threads |
 | [sample-spring-webflux](./sample-spring-webflux) | Reactive Spring WebFlux API | 8081 | WebFlux, R2DBC, Reactor, Virtual Threads |
 | [sample-spring-batch](./sample-spring-batch) | Spring Batch job processing | 8082 | Spring Batch, Chunk Processing |
+| [sample-microservices](./sample-microservices) | HTTP + RabbitMQ messaging sample | 8080 | Spring Web, AMQP, Actuator |
 
 ## Features Demonstrated
 
@@ -37,6 +38,11 @@ This directory contains sample Spring Boot projects demonstrating the dynamic Op
 - Item Reader/Processor/Writer pattern
 - Job orchestration via REST API
 - Batch attribute extraction
+
+### Microservices
+- HTTP order API plus RabbitMQ publish/consume
+- Per-instance processing (`processedBy`)
+- HTTP smoke without Docker: `management.health.rabbit.enabled=false` (default) and publish failures are logged without failing the HTTP request
 
 ## Prerequisites
 
@@ -79,7 +85,23 @@ cd sample-projects/sample-spring-webflux
 # Batch (port 8082)
 cd sample-projects/sample-spring-batch
 ./scripts/start.sh
+
+# Microservices (port 8080; HTTP works without RabbitMQ)
+cd sample-projects/sample-microservices
+./scripts/run.sh 8080
 ```
+
+### WebMVC WAR for WildFly / JBoss EAP 8 (`-Pjboss`)
+
+The default `mvn clean package` still produces the executable fat-jar `sample-spring-webmvc-1.0.0.jar`.
+
+```bash
+cd sample-projects/sample-spring-webmvc
+mvn clean package -Pjboss -DskipTests
+# generates target/sample-spring-webmvc.war (Tomcat provided, WEB-INF/lib-provided)
+```
+
+Deploy `sample-spring-webmvc.war` to WildFly. The context path is `/sample-spring-webmvc`, so APIs are at `http://localhost:8080/sample-spring-webmvc/api/...`.
 
 ### 4. View Traces
 
@@ -130,6 +152,18 @@ curl -X POST http://localhost:8082/api/batch/run
 curl http://localhost:8082/api/batch/processed
 ```
 
+### Microservices (port 8080)
+
+```bash
+# Health
+curl http://localhost:8080/api/health
+
+# Create an order
+curl -X POST http://localhost:8080/api/orders \
+  -H "Content-Type: application/json" \
+  -d '{"customerId":"CUST-001","productId":"PROD-001","quantity":2,"unitPrice":999.99}'
+```
+
 ## Instrumentation Configuration
 
 Each project has its own `instrumentation.json` in `src/main/resources/` demonstrating:
@@ -151,6 +185,7 @@ Each project includes a test script that:
 cd sample-projects/sample-spring-webmvc && ./scripts/test.sh
 cd sample-projects/sample-spring-webflux && ./scripts/test.sh
 cd sample-projects/sample-spring-batch && ./scripts/test.sh
+cd sample-projects/sample-microservices && ./scripts/test.sh
 
 # Or test all from parent directory
 cd sample-projects && ./test-all.sh
@@ -159,6 +194,7 @@ cd sample-projects && ./test-all.sh
 ./test-all.sh webmvc
 ./test-all.sh webflux
 ./test-all.sh batch
+./test-all.sh microservices
 ```
 
 ### What the Tests Verify

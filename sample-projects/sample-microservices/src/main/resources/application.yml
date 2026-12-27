@@ -7,6 +7,10 @@ spring:
     port: 5672
     username: guest
     password: guest
+    listener:
+      simple:
+        missing-queues-fatal: false
+        auto-startup: ${RABBIT_LISTENER_AUTO_STARTUP:true}
 
 server:
   port: ${PORT:8080}
@@ -23,6 +27,11 @@ management:
   endpoint:
     health:
       show-details: always
+  health:
+    rabbit:
+      # HTTP smoke works without RabbitMQ/Docker. Set MANAGEMENT_HEALTH_RABBIT_ENABLED=true
+      # (or omit and override) when a broker is available and you want broker health.
+      enabled: ${MANAGEMENT_HEALTH_RABBIT_ENABLED:false}
 
 logging:
   level:

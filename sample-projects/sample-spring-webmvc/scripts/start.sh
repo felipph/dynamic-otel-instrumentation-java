@@ -8,15 +8,21 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 EXTENSION_DIR="$(dirname "$(dirname "$PROJECT_DIR")")"
+ROOT_DIR="$EXTENSION_DIR"
 
 # Default values
 OTEL_AGENT_VERSION="2.25.0"
 OTEL_AGENT_URL="https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v${OTEL_AGENT_VERSION}/opentelemetry-javaagent.jar"
-OTEL_AGENT_PATH="${PROJECT_DIR}/target/opentelemetry-javaagent.jar"
-EXTENSION_PATH="${EXTENSION_DIR}/target/dynamic-instrumentation-agent-1.1.0.jar"
+OTEL_AGENT_DIR="$(cd "$PROJECT_DIR/.." && pwd)/.otel-agent"
+OTEL_AGENT_PATH="${OTEL_AGENT_DIR}/opentelemetry-javaagent.jar"
 CONFIG_PATH="${PROJECT_DIR}/src/main/resources/instrumentation.json"
 OTEL_ENDPOINT="${OTEL_ENDPOINT:-http://localhost:4317}"
 SERVICE_NAME="${SERVICE_NAME:-sample-spring-webmvc}"
+SERVER_PORT="${SERVER_PORT:-8080}"
+
+export OTEL_METRICS_EXPORTER="${OTEL_METRICS_EXPORTER:-none}"
+export OTEL_LOGS_EXPORTER="${OTEL_LOGS_EXPORTER:-none}"
+export OTEL_TRACES_EXPORTER="${OTEL_TRACES_EXPORTER:-otlp}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -34,6 +40,10 @@ log_warn() {
 
 log_error() {
     echo -e "${RED}[ERROR]${NC} $1"
+}
+
+resolve_extension() {
+    EXTENSION_PATH="$(/bin/ls -t "$ROOT_DIR"/target/dynamic-instrumentation-agent-*.jar 2>/dev/null | grep -v original- | head -1 || true)"
 }
 
 # Check if Maven is installed
@@ -56,23 +66,29 @@ build_project() {
 download_otel_agent() {
     if [ ! -f "$OTEL_AGENT_PATH" ]; then
         log_info "Downloading OpenTelemetry Java Agent v${OTEL_AGENT_VERSION}..."
-        mkdir -p "$(dirname "$OTEL_AGENT_PATH")"
+        mkdir -p "$OTEL_AGENT_DIR"
         curl -L -o "$OTEL_AGENT_PATH" "$OTEL_AGENT_URL"
         log_info "Download complete."
     else
-        log_info "OpenTelemetry Java Agent already exists."
+        log_info "OpenTelemetry Java Agent already exists at $OTEL_AGENT_PATH"
     fi
 }
 
 # Build the extension
 build_extension() {
-    if [ ! -f "$EXTENSION_PATH" ]; then
+    resolve_extension
+    if [ -z "$EXTENSION_PATH" ] || [ ! -f "$EXTENSION_PATH" ]; then
         log_info "Building dynamic instrumentation extension..."
         cd "$EXTENSION_DIR"
         mvn clean package -DskipTests -q
+        resolve_extension
         log_info "Extension build complete."
     else
-        log_info "Extension already exists."
+        log_info "Extension already exists: $EXTENSION_PATH"
+    fi
+    if [ -z "$EXTENSION_PATH" ] || [ ! -f "$EXTENSION_PATH" ]; then
+        log_error "Could not resolve dynamic-instrumentation-agent JAR in $ROOT_DIR/target"
+        exit 1
     fi
 }
 
@@ -84,6 +100,8 @@ start_app() {
     log_info "  Config Path: $CONFIG_PATH"
     log_info "  Extension Path: $EXTENSION_PATH"
     log_info "  Otel Agent Path: $OTEL_AGENT_PATH"
+    log_info "  Server Port: $SERVER_PORT"
+    log_info "  Traces exporter: $OTEL_TRACES_EXPORTER"
 
     cd "$PROJECT_DIR"
 
@@ -95,6 +113,7 @@ start_app() {
         -Dotel.service.name="$SERVICE_NAME" \
         -Dotel.exporter.otlp.endpoint="$OTEL_ENDPOINT" \
         -Dotel.exporter.otlp.protocol=grpc \
+        -Dserver.port="$SERVER_PORT" \
         -jar target/sample-spring-webmvc-1.0.0.jar
 }
 

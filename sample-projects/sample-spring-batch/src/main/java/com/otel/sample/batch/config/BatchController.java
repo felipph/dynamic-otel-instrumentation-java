@@ -40,15 +40,20 @@ public class BatchController {
     }
 
     @PostMapping("/run")
-    public Map<String, Object> runJob() throws Exception {
+    public Map<String, Object> runJob(
+            @RequestParam(required = false) String runId,
+            @RequestParam(required = false) Long timestamp) throws Exception {
         log.info("REST request to run batch job");
 
         // Reset reader for new run
         transactionReader.reset();
 
-        JobParameters jobParameters = new JobParametersBuilder()
-                .addLong("timestamp", System.currentTimeMillis())
-                .toJobParameters();
+        JobParametersBuilder parametersBuilder = new JobParametersBuilder()
+                .addLong("timestamp", timestamp != null ? timestamp : System.currentTimeMillis());
+        if (runId != null && !runId.isBlank()) {
+            parametersBuilder.addString("runId", runId);
+        }
+        JobParameters jobParameters = parametersBuilder.toJobParameters();
 
         JobExecution execution = jobLauncher.run(transactionProcessingJob, jobParameters);
 

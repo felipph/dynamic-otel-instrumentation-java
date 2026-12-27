@@ -8,6 +8,7 @@ set -e
 BASE_URL="${1:-http://localhost:8082}"
 JAEGER_URL="${JAEGER_URL:-http://localhost:16686}"
 SERVICE_NAME="sample-spring-batch"
+RUN_ID="$(date +%s)-$$-$RANDOM"
 
 # Colors
 RED='\033[0;31m'
@@ -16,15 +17,15 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
-log_test() { echo -e "${BLUE}[TEST]${NC} $1"; }
-log_pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
-log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
+log_info() { echo -e "${GREEN}[INFO]${NC} $1" >&2; }
+log_test() { echo -e "${BLUE}[TEST]${NC} $1" >&2; }
+log_pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
+log_fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
 # Check if application is running
 check_app() {
     log_test "Checking if application is running..."
-    if curl -s "$BASE_URL/api/batch/processed" > /dev/null 2>&1; then
+    if curl -sf "$BASE_URL/api/batch/processed" > /dev/null 2>&1; then
         log_pass "Application is running at $BASE_URL"
         return 0
     else
@@ -37,7 +38,7 @@ check_app() {
 # Clear previous runs
 clear_processed() {
     log_test "Clearing previous processed transactions..."
-    curl -s -X DELETE "$BASE_URL/api/batch/processed" > /dev/null
+    curl -sf -X DELETE "$BASE_URL/api/batch/processed" > /dev/null
     log_pass "Cleared previous data"
 }
 
@@ -45,8 +46,9 @@ clear_processed() {
 run_batch_job() {
     log_test "=== Running Batch Job ==="
 
-    log_test "Starting transaction processing job..."
-    JOB_RESPONSE=$(curl -s -X POST "$BASE_URL/api/batch/run")
+    local RUN_PARAM="${1:-$RUN_ID}"
+    log_test "Starting transaction processing job (runId=$RUN_PARAM)..."
+    JOB_RESPONSE=$(curl -sf -X POST "$BASE_URL/api/batch/run?runId=${RUN_PARAM}&timestamp=$(python3 -c 'import time; print(int(time.time()*1000))')")
 
     JOB_ID=$(echo "$JOB_RESPONSE" | grep -o '"jobId":[0-9]*' | cut -d: -f2)
     STATUS=$(echo "$JOB_RESPONSE" | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
@@ -73,7 +75,7 @@ check_processed() {
     log_test "=== Checking Processed Transactions ==="
 
     log_test "Fetching processed transactions..."
-    RESPONSE=$(curl -s "$BASE_URL/api/batch/processed")
+    RESPONSE=$(curl -sf "$BASE_URL/api/batch/processed")
 
     COUNT=$(echo "$RESPONSE" | grep -o '"count":[0-9]*' | cut -d: -f2)
 
@@ -87,10 +89,11 @@ check_processed() {
 
         # Show sample transactions
         log_info "Sample transaction data:"
-        echo "$RESPONSE" | head -c 500
-        echo "..."
+        echo "$RESPONSE" | head -c 500 >&2
+        echo "..." >&2
     else
         log_fail "No transactions processed"
+        return 1
     fi
 }
 
@@ -102,13 +105,18 @@ test_multiple_runs() {
     clear_processed
 
     log_test "Running second batch job..."
-    curl -s -X POST "$BASE_URL/api/batch/run" > /dev/null
+    curl -sf -X POST "$BASE_URL/api/batch/run?runId=${RUN_ID}-second&timestamp=$(python3 -c 'import time; print(int(time.time()*1000))')" > /dev/null
     sleep 3
 
-    RESPONSE=$(curl -s "$BASE_URL/api/batch/processed")
+    RESPONSE=$(curl -sf "$BASE_URL/api/batch/processed")
     COUNT=$(echo "$RESPONSE" | grep -o '"count":[0-9]*' | cut -d: -f2)
 
-    log_pass "Second job processed $COUNT transactions"
+    if [ -n "$COUNT" ] && [ "$COUNT" -gt 0 ]; then
+        log_pass "Second job processed $COUNT transactions"
+    else
+        log_fail "Second job processed no transactions"
+        return 1
+    fi
 }
 
 # Check traces in Jaeger
@@ -119,7 +127,7 @@ check_traces() {
 
     log_test "Looking for traces in Jaeger..."
 
-    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=10")
+    TRACES=$(curl -s "$JAEGER_URL/api/traces?service=$SERVICE_NAME&limit=10" || true)
 
     if echo "$TRACES" | grep -q '"traceID"'; then
         TRACE_COUNT=$(echo "$TRACES" | grep -o '"traceID"' | wc -l)
@@ -149,33 +157,32 @@ check_traces() {
 
         log_info "View traces at: $JAEGER_URL/search?service=$SERVICE_NAME"
     else
-        log_fail "No traces found in Jaeger"
-        log_info "Make sure Jaeger is running"
+        log_info "No traces found in Jaeger (optional when Jaeger/Docker is not running)"
     fi
 }
 
 # Main test flow
 main() {
-    echo ""
-    echo "========================================"
-    echo "  Testing sample-spring-batch"
-    echo "========================================"
-    echo ""
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Testing sample-spring-batch" >&2
+    echo "========================================" >&2
+    echo "" >&2
 
     check_app || exit 1
 
     clear_processed
-    JOB_ID=$(run_batch_job)
+    JOB_ID=$(run_batch_job "$RUN_ID")
     check_processed
     test_multiple_runs
 
-    echo ""
+    echo "" >&2
     check_traces
 
-    echo ""
-    echo "========================================"
-    echo "  Test Complete"
-    echo "========================================"
+    echo "" >&2
+    echo "========================================" >&2
+    echo "  Test Complete" >&2
+    echo "========================================" >&2
 }
 
 main "$@"
