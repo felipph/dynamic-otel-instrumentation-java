@@ -46,9 +46,9 @@ public interface ConfigManagerMBean {
     boolean isDebugEnabled();
 
     /**
-     * Get the number of classes that have been instrumented.
+     * Get the number of distinct classes that currently have instrumentation rules.
      *
-     * @return the count of instrumented classes
+     * @return the count of distinct configured class names
      */
     int getInstrumentedClassCount();
 }

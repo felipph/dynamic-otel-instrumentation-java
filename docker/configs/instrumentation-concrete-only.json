@@ -6,27 +6,31 @@
   "instrumentations": [
     {
       "_comment": "Interface-based instrumentation - only concrete implementations will be instrumented",
-      "className": "com.sample.app.ejb.service.IOrderService",
+      "className": "com.otel.sample.webmvc.service.OrderService",
       "methodName": "createOrder",
       "attributes": [
-        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.service.customer_id" },
-        { "argIndex": 0, "methodCall": "getPaymentMethod", "attributeName": "app.service.payment_method" }
+        { "argIndex": 0, "methodCall": "getCustomerId", "attributeName": "app.order.customer_id" },
+        { "argIndex": 0, "methodCall": "getItems.size", "attributeName": "app.order.item_count" }
+      ],
+      "returnValueAttributes": [
+        { "methodCall": "getId", "attributeName": "app.order.created_id" },
+        { "methodCall": "getOrderNumber", "attributeName": "app.order.order_number" }
       ]
     },
     {
-      "className": "com.sample.app.ejb.service.IOrderService",
-      "methodName": "processOrder",
+      "className": "com.otel.sample.webmvc.service.OrderService",
+      "methodName": "getOrderById",
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.order_id" }
+        { "argIndex": 0, "attributeName": "app.order.requested_id" }
       ]
     },
     {
-      "_comment": "This method overrides global concreteOnly to false - will instrument abstract classes too",
-      "className": "com.sample.app.ejb.service.ICustumerService",
-      "methodName": "getCustomer",
+      "_comment": "This method overrides global concreteOnly to false",
+      "className": "com.otel.sample.webmvc.service.CustomerService",
+      "methodName": "getCustomerById",
       "concreteOnly": false,
       "attributes": [
-        { "argIndex": 0, "attributeName": "app.service.customer_id" }
+        { "argIndex": 0, "attributeName": "app.customer.requested_id" }
       ]
     }
   ]

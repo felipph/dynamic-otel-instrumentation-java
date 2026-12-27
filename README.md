@@ -35,7 +35,8 @@ This project builds a JAR that plugs into the official **OpenTelemetry Java Agen
 | **100% Config-Driven** | All instrumentation defined in `instrumentation.json` |
 | **Zero Code Changes** | No modifications to the target application |
 | **Method-Level Instrumentation** | Target specific classes and methods with custom attribute extraction |
-| **Package-Level Instrumentation** | Instrument all classes in a package, optionally filtered by annotations |
+| **Package-Level Instrumentation** | Instrument classes in a package, optionally filtered by annotations; `publicOnly` defaults to `true` |
+| **No `<clinit>` spans** | Static initializers are skipped in package mode |
 | **Interface-Aware** | Configure an interface — all implementations are instrumented automatically |
 | **Concrete-Only Mode** | Skip abstract classes when instrumenting interfaces — only instrument leaf implementations |
 | **Interface Detection** | Spans carry a `code.instrumented.interface` attribute when the match came from an interface |
@@ -44,7 +45,9 @@ This project builds a JAR that plugs into the official **OpenTelemetry Java Agen
 | **Return Value Capture** | Extract attributes from method return values |
 | **ClassLoader Safe** | Runs as an OTel Agent extension — classloader isolation handled automatically |
 | **JMX Management** | Runtime control via JMX MBeans |
-| **Incremental Hot Reload** | Only retransform classes affected by config changes — fast even with 4k+ classes |
+| **Incremental Hot Reload** | Retransforms classes affected by method, package, and `concreteOnly` changes |
+| **Keep-last-good config** | Invalid JSON on reload keeps the last good snapshot |
+| **Optional file watcher** | Off by default; enable with `-Dotel.dynamic.watch.enabled=true` |
 
 ### How It Works (High Level)
 
@@ -55,7 +58,7 @@ This project builds a JAR that plugs into the official **OpenTelemetry Java Agen
 │  1. OTel Java Agent loads (-javaagent)                      │
 │  2. Agent discovers this extension via SPI                  │
 │  3. Extension reads instrumentation.json                    │
-│  4. Creates TypeInstrumentation instances per class/package │
+│  4. Registers a single GlobalTypeInstrumentation            │
 │  5. ByteBuddy injects advice into matched methods           │
 │  6. Every call to an instrumented method creates a Span     │
 │  7. Spans are exported via OTLP to your collector           │
@@ -85,7 +88,7 @@ bash scripts/build.sh
 mvn clean package -DskipTests
 ```
 
-This produces `target/dynamic-instrumentation-agent-1.1.0.jar`.
+This produces `target/dynamic-instrumentation-agent-1.2.0.jar`.
 
 ### 2. Create Your Configuration
 
@@ -125,8 +128,8 @@ To enable **hot reload** (runtime configuration updates without restart), the ex
 ```bash
 java \
   -javaagent:/path/to/opentelemetry-javaagent.jar \
-  -javaagent:/path/to/dynamic-instrumentation-agent-1.1.0.jar \
-  -Dotel.javaagent.extensions=/path/to/dynamic-instrumentation-agent-1.1.0.jar \
+  -javaagent:/path/to/dynamic-instrumentation-agent-1.2.0.jar \
+  -Dotel.javaagent.extensions=/path/to/dynamic-instrumentation-agent-1.2.0.jar \
   -Dinstrumentation.config.path=/path/to/instrumentation.json \
   -Dotel.service.name=my-application \
   -Dotel.exporter.otlp.endpoint=http://localhost:4317 \
@@ -135,6 +138,16 @@ java \
 ```
 
 > **Note:** The second `-javaagent` flag is required for hot reload functionality. Without it, the extension will still work for static instrumentation but `reloadConfiguration()` via JMX will not be able to retransform already-loaded classes.
+
+To reload automatically when the JSON file changes, opt in to the file watcher:
+
+```bash
+-Dotel.dynamic.watch.enabled=true
+# or
+export OTEL_DYNAMIC_WATCH_ENABLED=true
+```
+
+Without that flag, reload stays on the JMX MBean (`jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration`).
 
 ### 4. View Traces
 
@@ -162,6 +175,7 @@ Each entry instruments **all public methods** of all classes in a package.
 | `packageName` | String | **Yes** | — | Fully qualified package name (e.g., `com.myapp.service`) |
 | `recursive` | boolean | No | `false` | If `true`, includes all sub-packages |
 | `annotations` | String[] | No | `[]` | If non-empty, only classes annotated with at least one of these are instrumented |
+| `publicOnly` | boolean | No | `true` | If `true`, package mode instruments only public methods. `<clinit>` is never instrumented |
 
 **Example — Instrument all Spring services recursively:**
 
@@ -171,6 +185,7 @@ Each entry instruments **all public methods** of all classes in a package.
     {
       "packageName": "com.myapp",
       "recursive": true,
+      "publicOnly": true,
       "annotations": [
         "org.springframework.stereotype.Service",
         "org.springframework.stereotype.Repository",
@@ -614,30 +629,62 @@ This makes it easy to filter traces in your backend to find all spans that origi
 
 ### JBoss / WildFly
 
-The `standalone.conf` must set the `-javaagent` flag (WildFly overrides `JAVA_OPTS`):
+Validated on WildFly 35.0.1.Final + JDK 21 (Jakarta EE 10, same recipe as JBoss EAP 8).
+
+**Never replace** the server's original `standalone.conf`. Append the agent flags so heap, `preferIPv4Stack`, `jboss.modules.system.pkgs` and the `--add-opens` injected by `standalone.sh` stay intact:
 
 ```bash
-# docker/configs/standalone.conf
-JAVA_OPTS="$JAVA_OPTS -javaagent:/opt/jboss/agents/opentelemetry-javaagent.jar"
-JAVA_OPTS="$JAVA_OPTS -javaagent:/opt/jboss/agents/dynamic-instrumentation-extension.jar"
-JAVA_OPTS="$JAVA_OPTS -Dotel.javaagent.extensions=/opt/jboss/agents/dynamic-instrumentation-extension.jar"
+# Adjust JAR paths, then:
+cat docker/configs/standalone.conf >> "$JBOSS_HOME/bin/standalone.conf"
 ```
 
-In `docker-compose.yml`:
+```bash
+# docker/configs/standalone.conf (append-only snippet)
+JAVA_OPTS="$JAVA_OPTS -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
+JAVA_OPTS="$JAVA_OPTS -javaagent:/opt/jboss/agents/opentelemetry-javaagent.jar"
+JAVA_OPTS="$JAVA_OPTS -javaagent:/opt/jboss/agents/dynamic-instrumentation-agent.jar"
+JAVA_OPTS="$JAVA_OPTS -Dotel.javaagent.extensions=/opt/jboss/agents/dynamic-instrumentation-agent.jar"
+JAVA_OPTS="$JAVA_OPTS -Dinstrumentation.config.path=/opt/otel/config/instrumentation.json"
+```
+
+Do **not** pass `-Dcom.sun.management.jmxremote.*` at WildFly/JBoss EAP start. The JDK JMX agent initializes JUL before `org.jboss.logmanager.LogManager` is on the boot classpath and the server aborts with `WFLYSRV0056`. After boot, reload with:
+
+```bash
+jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager reloadConfiguration
+# or open JMX only after LogManager is up:
+jcmd <pid> ManagementAgent.start jmxremote.port=29999 jmxremote.rmi.port=29999 \
+  jmxremote.authenticate=false jmxremote.ssl=false
+```
+
+Spring Boot 3.x WAR deployments need `WEB-INF/jboss-deployment-structure.xml` to isolate Logback from the server SLF4J/JBoss LogManager binding. This repository ships that descriptor for `sample-spring-webmvc`. Build the WAR with:
+
+```bash
+mvn -f sample-projects/sample-spring-webmvc/pom.xml clean package -Pjboss -DskipTests
+```
+
+The app is served at `/sample-spring-webmvc` (`/api/products`, `/customers`, `/orders`, `/payments/process`) and uses in-memory H2.
+
+Local E2E without Docker: `./scripts/test-jboss-eap.sh`.
+
+In `docker-compose.yml` the official WildFly image appends `JAVA_OPTS_APPEND` to the original conf (no truncated `standalone.conf` mount):
 
 ```yaml
 jboss:
+  image: quay.io/wildfly/wildfly:35.0.1.Final-jdk21
   environment:
     JAVA_OPTS_APPEND: >-
-      -Dotel.service.name=my-application
+      -Djava.util.logging.manager=org.jboss.logmanager.LogManager
+      -javaagent:/opt/jboss/agents/opentelemetry-javaagent.jar
+      -javaagent:/opt/jboss/agents/dynamic-instrumentation-agent.jar
+      -Dotel.javaagent.extensions=/opt/jboss/agents/dynamic-instrumentation-agent.jar
       -Dinstrumentation.config.path=/opt/otel/config/instrumentation.json
-    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
-    OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+    OTEL_METRICS_EXPORTER: "none"
+    OTEL_LOGS_EXPORTER: "none"
   volumes:
-    - ./opentelemetry-javaagent.jar:/opt/jboss/agents/opentelemetry-javaagent.jar:ro
-    - ../target/dynamic-instrumentation-agent-1.1.0.jar:/opt/jboss/agents/dynamic-instrumentation-extension.jar:ro
+    - ../sample-projects/.otel-agent/opentelemetry-javaagent.jar:/opt/jboss/agents/opentelemetry-javaagent.jar:ro
+    - ../target/dynamic-instrumentation-agent-1.2.0.jar:/opt/jboss/agents/dynamic-instrumentation-agent.jar:ro
     - ./configs/instrumentation.json:/opt/otel/config/instrumentation.json:ro
-    - ./configs/standalone.conf:/opt/jboss/wildfly/bin/standalone.conf:ro
+    - ../sample-projects/sample-spring-webmvc/target/sample-spring-webmvc.war:/opt/jboss/wildfly/standalone/deployments/sample-spring-webmvc.war:ro
 ```
 
 ### Tomcat
@@ -710,6 +757,8 @@ The extension registers a JMX MBean at `com.otel.dynamic:type=ConfigManager`.
 
 ### Hot Reload via JMX
 
+Reload with `jcmd` after the MBean registers (~30s). On WildFly/JBoss EAP do not enable `com.sun.management.jmxremote.*` at JVM start.
+
 When you call `reloadConfiguration()`, the extension:
 
 1. **Snapshots** current instrumentation checksums
@@ -730,6 +779,7 @@ The extension uses **checksum-based incremental retransformation** to minimize t
 | Change 1 attribute | ~1 class |
 | Reload unchanged config | 0 classes |
 | Remove a rule | affected classes only |
+| Change a package or `concreteOnly` | classes matching the changed package/hierarchy |
 
 **How it works:**
 - Each instrumentation rule (class#method) is assigned an MD5 checksum based on its attributes
@@ -765,7 +815,7 @@ jcmd <pid> JMX.invoke com.otel.dynamic:type=ConfigManager setDebugEnabled true
 
 **Checks:**
 - Verify `-javaagent` path is correct
-- For WildFly/JBoss: the flag **must** be in `standalone.conf`, not just `JAVA_OPTS_APPEND`
+- For WildFly/JBoss local installs: **append** the flags to the original `standalone.conf`. On the official Docker image, `JAVA_OPTS_APPEND` is the supported path
 - Verify `-Dotel.javaagent.extensions` points to the extension JAR
 
 ### No Spans Appearing
@@ -955,13 +1005,14 @@ POST /api/orders (HTTP span from OTel auto-instrumentation)
 
 ## Sample Projects
 
-This repository includes three sample Spring Boot projects that demonstrate the instrumentation capabilities:
+This repository includes four sample Spring Boot projects that demonstrate the instrumentation capabilities:
 
-| Project | Port | Description |
-|---------|------|-------------|
-| `sample-spring-webmvc` | 8080 | Traditional Spring WebMVC with JPA, Async methods, and Virtual Threads |
-| `sample-spring-webflux` | 8081 | Reactive Spring WebFlux with R2DBC and Reactor |
-| `sample-spring-batch` | 8082 | Spring Batch with chunk-oriented processing |
+| Project | Port | Start | Description |
+|---------|------|-------|-------------|
+| `sample-spring-webmvc` | 8080 | `./scripts/start.sh` | Spring WebMVC with JPA, Async, Virtual Threads; WAR via `-Pjboss` |
+| `sample-spring-webflux` | 8081 | `./scripts/start.sh` | Reactive Spring WebFlux with R2DBC and Reactor |
+| `sample-spring-batch` | 8082 | `./scripts/start.sh` | Spring Batch with chunk-oriented processing |
+| `sample-microservices` | 8091 | `./scripts/run.sh` | HTTP + RabbitMQ microservices |
 
 ### Quick Start with Sample Projects
 
@@ -969,16 +1020,16 @@ This repository includes three sample Spring Boot projects that demonstrate the 
 # Build the extension
 ./scripts/build.sh
 
-# Start the observability stack (Jaeger)
-./scripts/start-stack.sh
-
 # Start a sample project (WebMVC example)
 cd sample-projects/sample-spring-webmvc
-./scripts/run.sh
+./scripts/start.sh
 
-# Test the instrumentation
+# Test the instrumentation (safe to run twice)
+./scripts/test.sh
 ./scripts/test.sh
 ```
+
+WebFlux and Batch also use `./scripts/start.sh`. Microservices uses `./scripts/run.sh`.
 
 ### View Traces
 
@@ -993,6 +1044,7 @@ For detailed instructions, see [USING-SAMPLE-PROJECTS.md](USING-SAMPLE-PROJECTS.
 - [QUICKSTART.md](QUICKSTART.md) — Quick start guide with common commands
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Detailed architecture and instrumentation flow diagrams
 - [ROADMAP.md](ROADMAP.md) — Planned features and enhancements
+- [CHANGELOG.md](CHANGELOG.md) — Release notes
 - [USING-SAMPLE-PROJECTS.md](USING-SAMPLE-PROJECTS.md) — Guide to using the sample projects
 - [OpenTelemetry Java Agent Extensions](https://opentelemetry.io/docs/zero-code/java/agent/extensions/)
 - [ByteBuddy Documentation](https://bytebuddy.net/)
@@ -1000,4 +1052,4 @@ For detailed instructions, see [USING-SAMPLE-PROJECTS.md](USING-SAMPLE-PROJECTS.
 
 ---
 
-**Version:** 1.1.0 | **Java:** 8+ | **OTel Agent:** 2.25.0+
+**Version:** 1.2.0 | **Java:** 8+ | **OTel Agent:** 2.25.0+
